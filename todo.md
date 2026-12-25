@@ -92,7 +92,7 @@
 - [x] **Add subpass dependency support** — `SubpassDependency` is defined and subpass dependency chains and self-dependencies are demonstrated in the `subpass_dependencies` example.
 - [x] **Complete surface/WSI integration** — Surface creation functions (`vkCreateXlibSurfaceKHR`, `vkCreateWin32SurfaceKHR`, `vkCreateMetalSurfaceEXT`) are wrapped with appropriate CGO build tags for Linux, Windows, and Darwin. (Wrappers for `vkGetRenderAreaGranularity`, `vkGetDeviceMemoryCommitment`, `vkGetImageSubresourceLayout` are completed).
 - [x] **Add ray tracing extension support** — `VK_KHR_ray_tracing_pipeline` and acceleration structure extensions for modern GPU ray tracing.
-- [ ] **Build acceleration structures** — `CmdBuildAccelerationStructuresKHR` is a stub; it needs the geometry types, build sizes, and device addresses of acceleration structures.
+- [x] **Build acceleration structures** — `CmdBuildAccelerationStructuresKHR` builds and updates them from triangles, bounding boxes, and instances, with queries for build sizes and device addresses.
 - [x] **Add `VK_EXT_mesh_shader` support** — Mesh and task shader pipeline stages for advanced geometry processing.
 
 ---

@@ -188,6 +188,8 @@ const (
 	PipelineStage2IndexInput                   PipelineStageFlags2 = 0x1000000000
 	PipelineStage2VertexAttributeInput         PipelineStageFlags2 = 0x2000000000
 	PipelineStage2PreRasterizationShaders      PipelineStageFlags2 = 0x4000000000
+	PipelineStage2VideoDecodeKHR               PipelineStageFlags2 = 0x04000000
+	PipelineStage2VideoEncodeKHR               PipelineStageFlags2 = 0x08000000
 )
 
 // QueueSubmit2 submits command buffers to a queue with enhanced synchronization

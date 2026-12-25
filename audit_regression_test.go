@@ -140,6 +140,9 @@ func TestQueryPoolResultsSizeOverflow(t *testing.T) {
 	if _, _, err := GetQueryPoolResults(device, pool, 0, 1, 4, 0, QueryResultWithStatusKHR); !isValidationError(err) {
 		t.Errorf("missing room for the status: err = %v, want a validation error", err)
 	}
+	if _, _, err := GetQueryPoolResults(device, pool, 0, 2, 4, 4, QueryResultWithStatusKHR); !isValidationError(err) {
+		t.Errorf("missing room for the second status: err = %v, want a validation error", err)
+	}
 }
 
 func TestWriteDescriptorCount(t *testing.T) {

@@ -157,6 +157,10 @@ const (
 	AccessHostWriteBit                   AccessFlags = C.VK_ACCESS_HOST_WRITE_BIT
 	AccessMemoryReadBit                  AccessFlags = C.VK_ACCESS_MEMORY_READ_BIT
 	AccessMemoryWriteBit                 AccessFlags = C.VK_ACCESS_MEMORY_WRITE_BIT
+
+	// Accesses of VK_KHR_acceleration_structure
+	AccessAccelerationStructureReadBitKHR  AccessFlags = C.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+	AccessAccelerationStructureWriteBitKHR AccessFlags = C.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
 )
 
 // CreateShaderModule creates a shader module

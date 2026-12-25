@@ -2,6 +2,7 @@ package vulkan
 
 /*
 #include <vulkan/vulkan.h>
+#include "video_av1_compat.h"
 #include <stdlib.h>
 #include <string.h>
 */
@@ -54,6 +55,10 @@ type DeviceCreateInfo struct {
 	// EnabledMeshShaderFeatures enables features of VK_EXT_mesh_shader. It is
 	// required for the CmdDrawMeshTasks functions.
 	EnabledMeshShaderFeatures *PhysicalDeviceMeshShaderFeaturesEXT
+
+	// EnableVideoEncodeAV1 enables the videoEncodeAV1 feature of
+	// VK_KHR_video_encode_av1.
+	EnableVideoEncodeAV1 bool
 }
 
 // PhysicalDeviceFeatures contains physical device features
@@ -305,6 +310,12 @@ func buildFeatureChain(createInfo *DeviceCreateInfo) (*C.VkBaseOutStructure, err
 		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceRayTracingPipelineFeaturesKHR{
 			sType:              C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
 			rayTracingPipeline: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnableVideoEncodeAV1 {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceVideoEncodeAV1FeaturesKHR{
+			sType:          C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR,
+			videoEncodeAV1: C.VK_TRUE,
 		})
 	}
 	if f := createInfo.EnabledMeshShaderFeatures; f != nil {

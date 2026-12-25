@@ -69,6 +69,9 @@ import (
 type VideoDeviceFunctions struct {
 	device                  Device
 	updateSessionParameters C.PFN_vkUpdateVideoSessionParametersKHR
+
+	// Only available with VK_KHR_video_encode_queue.
+	getEncodedSessionParameters C.PFN_vkGetEncodedVideoSessionParametersKHR
 }
 
 // videoDeviceFunctionsMap provides per-device function pointer storage
@@ -108,6 +111,8 @@ func CreateVideoDeviceFunctions(device Device) (*VideoDeviceFunctions, error) {
 	funcs := &VideoDeviceFunctions{
 		device:                  device,
 		updateSessionParameters: C.load_vkUpdateVideoSessionParametersKHR(C.VkDevice(device)),
+
+		getEncodedSessionParameters: loadGetEncodedVideoSessionParameters(device),
 	}
 
 	videoDeviceFunctionsMap[device] = funcs
@@ -180,32 +185,6 @@ func ResetVideoFormatFunctions() {
 }
 
 // --------------------------------
-// Video Encoding Rate Control
-// --------------------------------
-
-// VideoEncodeRateControlMode represents video encode rate control modes
-type VideoEncodeRateControlMode uint32
-
-const (
-	VideoEncodeRateControlModeDefault  VideoEncodeRateControlMode = 0
-	VideoEncodeRateControlModeDisabled VideoEncodeRateControlMode = 1 // VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR
-	VideoEncodeRateControlModeCBR      VideoEncodeRateControlMode = 2 // VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR
-	VideoEncodeRateControlModeVBR      VideoEncodeRateControlMode = 4 // VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR
-)
-
-// VideoEncodeRateControlInfo contains rate control configuration
-type VideoEncodeRateControlInfo struct {
-	Mode                 VideoEncodeRateControlMode
-	LayerCount           uint32
-	AverageBitrate       uint64
-	MaxBitrate           uint64
-	FrameRateNumerator   uint32
-	FrameRateDenominator uint32
-	VirtualBufferSize    uint64
-	InitialBufferFill    uint64
-}
-
-// --------------------------------
 // Shared Session Creation Helpers
 // --------------------------------
 
@@ -228,6 +207,12 @@ type videoSessionHelperConfig struct {
 	EncodeH265Profile *VideoEncodeH265ProfileInfo
 	DecodeH264Profile *VideoDecodeH264ProfileInfo
 	DecodeH265Profile *VideoDecodeH265ProfileInfo
+	EncodeAV1Profile  *VideoEncodeAV1ProfileInfo
+	DecodeAV1Profile  *VideoDecodeAV1ProfileInfo
+
+	// Encode sessions only
+	MaxLevel    *VideoEncodeMaxLevel
+	RateControl *VideoEncodeRateControlInfo
 }
 
 func createVideoSessionHelper(device Device, config *videoSessionHelperConfig, codecOp VideoCodecOperationFlags) (VideoSession, error) {
@@ -244,6 +229,16 @@ func createVideoSessionHelper(device Device, config *videoSessionHelperConfig, c
 		EncodeH265:          config.EncodeH265Profile,
 		DecodeH264:          config.DecodeH264Profile,
 		DecodeH265:          config.DecodeH265Profile,
+		EncodeAV1:           config.EncodeAV1Profile,
+		DecodeAV1:           config.DecodeAV1Profile,
+	}
+
+	// Rate control is not part of a session: it is applied when recording. It
+	// is checked here so that mistakes surface early.
+	if config.RateControl != nil {
+		if err := config.RateControl.validateFor(codecOp, "createInfo.RateControl"); err != nil {
+			return VideoSession(NullHandle), err
+		}
 	}
 
 	sessionCreateInfo := &VideoSessionCreateInfo{
@@ -254,6 +249,7 @@ func createVideoSessionHelper(device Device, config *videoSessionHelperConfig, c
 		ReferencePictureFormat: config.ReferenceFormat,
 		MaxDpbSlots:            config.MaxDpbSlots,
 		MaxActiveReferences:    config.MaxActiveReferences,
+		EncodeMaxLevel:         config.MaxLevel,
 	}
 
 	return CreateVideoSession(device, sessionCreateInfo)
@@ -299,12 +295,32 @@ const (
 	H264Level5_0 H264Level = 50
 	H264Level5_1 H264Level = 51
 	H264Level5_2 H264Level = 52
+	H264Level6_0 H264Level = 60
+	H264Level6_1 H264Level = 61
+	H264Level6_2 H264Level = 62
 )
+
+// StdLevelIdc returns the value Vulkan uses for the level, which is an index
+// and not the level_idc of the bitstream.
+func (level H264Level) StdLevelIdc() (StdVideoH264LevelIdc, error) {
+	levels := []H264Level{
+		H264Level1_0, H264Level1_1, H264Level1_2, H264Level1_3, H264Level2_0, H264Level2_1, H264Level2_2,
+		H264Level3_0, H264Level3_1, H264Level3_2, H264Level4_0, H264Level4_1, H264Level4_2,
+		H264Level5_0, H264Level5_1, H264Level5_2, H264Level6_0, H264Level6_1, H264Level6_2,
+	}
+	for i, l := range levels {
+		if l == level {
+			return StdVideoH264LevelIdc1_0 + StdVideoH264LevelIdc(i), nil
+		}
+	}
+	return StdVideoH264LevelIdcInvalid, NewValidationError("Level", "is not a known H.264 level")
+}
 
 // H264EncodeSessionCreateInfo contains configuration for H.264 encode session.
 //
-// LIMITATION: Level and RateControl are not currently applied to the created
-// session; see https://github.com/darkace1998/Golang-Vulkan-api/issues/125.
+// Level is the highest level the session may produce; 0 leaves it to the
+// driver. RateControl is not a property of a session in Vulkan: pass the result
+// of InitialControlInfo to CmdControlVideoCoding to apply it.
 type H264EncodeSessionCreateInfo struct {
 	Width               uint32
 	Height              uint32
@@ -356,7 +372,17 @@ func (createInfo *H264EncodeSessionCreateInfo) helperConfig() *videoSessionHelpe
 	if createInfo.Profile != 0 {
 		config.EncodeH264Profile = &VideoEncodeH264ProfileInfo{StdProfileIdc: createInfo.Profile}
 	}
+	if createInfo.Level != 0 {
+		config.MaxLevel = &VideoEncodeMaxLevel{H264: createInfo.Level}
+	}
+	config.RateControl = createInfo.RateControl
 	return config
+}
+
+// InitialControlInfo returns the control info for the first coding scope of the
+// session: it resets the session and applies RateControl, if any.
+func (createInfo *H264EncodeSessionCreateInfo) InitialControlInfo() *VideoCodingControlInfo {
+	return &VideoCodingControlInfo{Flags: uint32(VideoCodingControlResetBit), RateControl: createInfo.RateControl}
 }
 
 // CreateH264EncodeSession creates an H.264 encode session with the given configuration
@@ -402,10 +428,26 @@ const (
 	H265Level6_2 H265Level = 186
 )
 
+// StdLevelIdc returns the value Vulkan uses for the level, which is an index
+// and not the general_level_idc of the bitstream.
+func (level H265Level) StdLevelIdc() (StdVideoH265LevelIdc, error) {
+	levels := []H265Level{
+		H265Level1_0, H265Level2_0, H265Level2_1, H265Level3_0, H265Level3_1, H265Level4_0, H265Level4_1,
+		H265Level5_0, H265Level5_1, H265Level5_2, H265Level6_0, H265Level6_1, H265Level6_2,
+	}
+	for i, l := range levels {
+		if l == level {
+			return StdVideoH265LevelIdc1_0 + StdVideoH265LevelIdc(i), nil
+		}
+	}
+	return StdVideoH265LevelIdcInvalid, NewValidationError("Level", "is not a known H.265 level")
+}
+
 // H265EncodeSessionCreateInfo contains configuration for H.265 encode session.
 //
-// LIMITATION: Level and RateControl are not currently applied to the created
-// session; see https://github.com/darkace1998/Golang-Vulkan-api/issues/125.
+// Level is the highest level the session may produce; 0 leaves it to the
+// driver. RateControl is not a property of a session in Vulkan: pass the result
+// of InitialControlInfo to CmdControlVideoCoding to apply it.
 type H265EncodeSessionCreateInfo struct {
 	Width               uint32
 	Height              uint32
@@ -457,7 +499,17 @@ func (createInfo *H265EncodeSessionCreateInfo) helperConfig() *videoSessionHelpe
 	if createInfo.Profile != 0 {
 		config.EncodeH265Profile = &VideoEncodeH265ProfileInfo{StdProfileIdc: createInfo.Profile}
 	}
+	if createInfo.Level != 0 {
+		config.MaxLevel = &VideoEncodeMaxLevel{H265: createInfo.Level}
+	}
+	config.RateControl = createInfo.RateControl
 	return config
+}
+
+// InitialControlInfo returns the control info for the first coding scope of the
+// session: it resets the session and applies RateControl, if any.
+func (createInfo *H265EncodeSessionCreateInfo) InitialControlInfo() *VideoCodingControlInfo {
+	return &VideoCodingControlInfo{Flags: uint32(VideoCodingControlResetBit), RateControl: createInfo.RateControl}
 }
 
 // CreateH265EncodeSession creates an H.265 encode session with the given configuration
@@ -502,7 +554,12 @@ const (
 	AV1Level6_3 AV1Level = 19
 )
 
-// AV1EncodeSessionCreateInfo contains configuration for AV1 encode session
+// AV1EncodeSessionCreateInfo contains configuration for AV1 encode session.
+//
+// Level is the highest level the session may produce; AV1Level2_0, the zero
+// value, leaves it to the driver. RateControl is not a property of a session in
+// Vulkan: pass the result of InitialControlInfo to CmdControlVideoCoding to
+// apply it.
 type AV1EncodeSessionCreateInfo struct {
 	Width               uint32
 	Height              uint32
@@ -536,11 +593,15 @@ func DefaultAV1EncodeSessionCreateInfo(width, height uint32) *AV1EncodeSessionCr
 	}
 }
 
-// CreateAV1EncodeSession creates an AV1 encode session with the given configuration.
-//
-// LIMITATION: AV1 codec-specific profile chaining is not implemented, so this
-// function currently always returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/124.
+// InitialControlInfo returns the control info for the first coding scope of the
+// session: it resets the session and applies RateControl, if any.
+func (createInfo *AV1EncodeSessionCreateInfo) InitialControlInfo() *VideoCodingControlInfo {
+	return &VideoCodingControlInfo{Flags: uint32(VideoCodingControlResetBit), RateControl: createInfo.RateControl}
+}
+
+// CreateAV1EncodeSession creates an AV1 encode session with the given
+// configuration. The device must have been created with
+// DeviceCreateInfo.EnableVideoEncodeAV1.
 func CreateAV1EncodeSession(device Device, createInfo *AV1EncodeSessionCreateInfo) (VideoSession, error) {
 	if createInfo == nil {
 		return VideoSession(NullHandle), NewValidationError("createInfo", "cannot be nil")
@@ -558,6 +619,12 @@ func CreateAV1EncodeSession(device Device, createInfo *AV1EncodeSessionCreateInf
 		PictureFormat:       createInfo.PictureFormat,
 		ReferenceFormat:     createInfo.ReferenceFormat,
 	}
+
+	config.EncodeAV1Profile = &VideoEncodeAV1ProfileInfo{StdProfile: createInfo.Profile}
+	if createInfo.Level != 0 {
+		config.MaxLevel = &VideoEncodeMaxLevel{AV1: createInfo.Level}
+	}
+	config.RateControl = createInfo.RateControl
 
 	return createVideoSessionHelper(device, config, VideoCodecOperationEncodeAV1Bit)
 }
@@ -578,6 +645,9 @@ type H264DecodeSessionCreateInfo struct {
 	QueueFamilyIndex    uint32
 	PictureFormat       Format
 	ReferenceFormat     Format
+
+	// Profile defaults to H264ProfileHigh.
+	Profile H264Profile
 }
 
 // DefaultH264DecodeSessionCreateInfo returns a default H.264 decode session configuration
@@ -614,6 +684,10 @@ func CreateH264DecodeSession(device Device, createInfo *H264DecodeSessionCreateI
 		ReferenceFormat:     createInfo.ReferenceFormat,
 	}
 
+	if createInfo.Profile != 0 {
+		config.DecodeH264Profile = &VideoDecodeH264ProfileInfo{StdProfileIdc: createInfo.Profile}
+	}
+
 	return createVideoSessionHelper(device, config, VideoCodecOperationDecodeH264Bit)
 }
 
@@ -629,6 +703,9 @@ type H265DecodeSessionCreateInfo struct {
 	QueueFamilyIndex    uint32
 	PictureFormat       Format
 	ReferenceFormat     Format
+
+	// Profile defaults to H265ProfileMain.
+	Profile H265Profile
 }
 
 // DefaultH265DecodeSessionCreateInfo returns a default H.265 decode session configuration
@@ -665,6 +742,10 @@ func CreateH265DecodeSession(device Device, createInfo *H265DecodeSessionCreateI
 		ReferenceFormat:     createInfo.ReferenceFormat,
 	}
 
+	if createInfo.Profile != 0 {
+		config.DecodeH265Profile = &VideoDecodeH265ProfileInfo{StdProfileIdc: createInfo.Profile}
+	}
+
 	return createVideoSessionHelper(device, config, VideoCodecOperationDecodeH265Bit)
 }
 
@@ -680,6 +761,12 @@ type AV1DecodeSessionCreateInfo struct {
 	QueueFamilyIndex    uint32
 	PictureFormat       Format
 	ReferenceFormat     Format
+
+	// Profile defaults to AV1ProfileMain.
+	Profile AV1Profile
+
+	// FilmGrainSupport must be set to decode pictures with film grain.
+	FilmGrainSupport bool
 }
 
 // DefaultAV1DecodeSessionCreateInfo returns a default AV1 decode session configuration
@@ -698,10 +785,6 @@ func DefaultAV1DecodeSessionCreateInfo(width, height uint32) *AV1DecodeSessionCr
 }
 
 // CreateAV1DecodeSession creates an AV1 decode session with the given configuration.
-//
-// LIMITATION: AV1 codec-specific profile chaining is not implemented, so this
-// function currently always returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/124.
 func CreateAV1DecodeSession(device Device, createInfo *AV1DecodeSessionCreateInfo) (VideoSession, error) {
 	if createInfo == nil {
 		return VideoSession(NullHandle), NewValidationError("createInfo", "cannot be nil")
@@ -720,6 +803,8 @@ func CreateAV1DecodeSession(device Device, createInfo *AV1DecodeSessionCreateInf
 		ReferenceFormat:     createInfo.ReferenceFormat,
 	}
 
+	config.DecodeAV1Profile = &VideoDecodeAV1ProfileInfo{StdProfile: createInfo.Profile, FilmGrainSupport: createInfo.FilmGrainSupport}
+
 	return createVideoSessionHelper(device, config, VideoCodecOperationDecodeAV1Bit)
 }
 
@@ -736,6 +821,14 @@ type DPBSlot struct {
 	PictureOrderCount int32
 	FrameNum          int32
 	IsLongTerm        bool
+}
+
+// VideoReferenceSlot returns the slot in the form CmdBeginVideoCoding,
+// CmdDecodeVideo and CmdEncodeVideo use. The caller adds the codec-specific
+// reference info for decoding and encoding.
+func (slot *DPBSlot) VideoReferenceSlot(codedExtent Extent2D) VideoReferenceSlot {
+	resource := CreateVideoPictureResource(slot.ImageView, slot.ImageLayout, codedExtent)
+	return VideoReferenceSlot{SlotIndex: slot.SlotIndex, PictureResource: &resource}
 }
 
 // DPBManager manages the decoded picture buffer for video decode/encode
@@ -895,10 +988,7 @@ const (
 	VideoCodingControlResetBit VideoCodingControlFlags = 0x00000001
 	// VideoCodingControlEncodeRateControlBit corresponds to
 	// VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR.
-	//
-	// LIMITATION: the spec requires VkVideoEncodeRateControlInfoKHR to be
-	// chained when this bit is set, which CmdControlVideoCoding cannot do yet;
-	// see https://github.com/darkace1998/Golang-Vulkan-api/issues/125.
+	// CmdControlVideoCoding sets it if VideoCodingControlInfo.RateControl is set.
 	VideoCodingControlEncodeRateControlBit  VideoCodingControlFlags = 0x00000002
 	VideoCodingControlEncodeQualityLevelBit VideoCodingControlFlags = 0x00000004
 
@@ -992,11 +1082,6 @@ func GetVideoFormatProperties(physicalDevice PhysicalDevice, videoProfile *Video
 // Video Session Parameter Update
 // --------------------------------
 
-// VideoSessionParametersUpdateInfo contains update information for video session parameters
-type VideoSessionParametersUpdateInfo struct {
-	UpdateSequenceCount uint32
-}
-
 // UpdateVideoSessionParameters updates video session parameters, dispatching
 // through the function pointer resolved for this specific device (loaded on
 // first use via CreateVideoDeviceFunctions).
@@ -1020,10 +1105,12 @@ func UpdateVideoSessionParameters(device Device, videoSessionParameters VideoSes
 		}
 	}
 
-	var cUpdateInfo C.VkVideoSessionParametersUpdateInfoKHR
-	cUpdateInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_UPDATE_INFO_KHR
-	cUpdateInfo.pNext = nil
-	cUpdateInfo.updateSequenceCount = C.uint32_t(updateInfo.UpdateSequenceCount)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cUpdateInfo, err := buildCVideoSessionParametersUpdateInfo(updateInfo, &pinner)
+	if err != nil {
+		return err
+	}
 
 	result := Result(C.call_vkUpdateVideoSessionParametersKHR(
 		funcs.updateSessionParameters,

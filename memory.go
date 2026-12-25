@@ -23,6 +23,11 @@ type BufferCreateInfo struct {
 	// QueueFamilyIndices lists the queue families that access the buffer. It
 	// is required for SharingModeConcurrent and ignored otherwise.
 	QueueFamilyIndices []uint32
+
+	// VideoProfiles lists the profiles of the video sessions that use the
+	// buffer. It is required for the video usages and may hold at most one
+	// decode profile, with any number of encode profiles.
+	VideoProfiles []VideoProfileInfo
 }
 
 // BufferCreateFlags represents buffer creation flags
@@ -56,6 +61,12 @@ const (
 	BufferUsageAccelerationStructureBuildInputReadOnlyBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
 	BufferUsageAccelerationStructureStorageBitKHR            BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
 	BufferUsageShaderBindingTableBitKHR                      BufferUsageFlags = C.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+
+	// Usages for video coding; they require BufferCreateInfo.VideoProfiles
+	BufferUsageVideoDecodeSrcBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR
+	BufferUsageVideoDecodeDstBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_DECODE_DST_BIT_KHR
+	BufferUsageVideoEncodeDstBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR
+	BufferUsageVideoEncodeSrcBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
 )
 
 // SharingMode represents resource sharing mode
@@ -114,6 +125,11 @@ type ImageCreateInfo struct {
 	// QueueFamilyIndices lists the queue families that access the image. It
 	// is required for SharingModeConcurrent and ignored otherwise.
 	QueueFamilyIndices []uint32
+
+	// VideoProfiles lists the profiles of the video sessions that use the
+	// image. It is required for the video usages and may hold at most one
+	// decode profile, with any number of encode profiles.
+	VideoProfiles []VideoProfileInfo
 }
 
 // ImageType represents image types
@@ -201,6 +217,10 @@ const (
 	FormatB8G8R8A8Uint        Format = C.VK_FORMAT_B8G8R8A8_UINT
 	FormatB8G8R8A8Sint        Format = C.VK_FORMAT_B8G8R8A8_SINT
 	FormatB8G8R8A8Srgb        Format = C.VK_FORMAT_B8G8R8A8_SRGB
+	FormatR32Sfloat           Format = C.VK_FORMAT_R32_SFLOAT
+	FormatR32G32Sfloat        Format = C.VK_FORMAT_R32G32_SFLOAT
+	FormatR32G32B32Sfloat     Format = C.VK_FORMAT_R32G32B32_SFLOAT
+	FormatR32G32B32A32Sfloat  Format = C.VK_FORMAT_R32G32B32A32_SFLOAT
 	FormatD16Unorm            Format = C.VK_FORMAT_D16_UNORM
 	FormatX8D24UnormPack32    Format = C.VK_FORMAT_X8_D24_UNORM_PACK32
 	FormatD32Sfloat           Format = C.VK_FORMAT_D32_SFLOAT
@@ -246,6 +266,14 @@ const (
 	ImageUsageDepthStencilAttachmentBit ImageUsageFlags = C.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
 	ImageUsageTransientAttachmentBit    ImageUsageFlags = C.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
 	ImageUsageInputAttachmentBit        ImageUsageFlags = C.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+
+	// Usages for video coding; they require ImageCreateInfo.VideoProfiles
+	ImageUsageVideoDecodeDstBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
+	ImageUsageVideoDecodeSrcBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR
+	ImageUsageVideoDecodeDpbBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+	ImageUsageVideoEncodeDstBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_DST_BIT_KHR
+	ImageUsageVideoEncodeSrcBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
+	ImageUsageVideoEncodeDpbBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR
 )
 
 // ImageLayout represents image layouts
@@ -262,6 +290,14 @@ const (
 	ImageLayoutTransferDstOptimal            ImageLayout = C.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 	ImageLayoutPreinitialized                ImageLayout = C.VK_IMAGE_LAYOUT_PREINITIALIZED
 	ImageLayoutPresentSrcKHR                 ImageLayout = C.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
+	// Layouts for video coding
+	ImageLayoutVideoDecodeDstKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR
+	ImageLayoutVideoDecodeSrcKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_SRC_KHR
+	ImageLayoutVideoDecodeDpbKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR
+	ImageLayoutVideoEncodeDstKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_DST_KHR
+	ImageLayoutVideoEncodeSrcKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR
+	ImageLayoutVideoEncodeDpbKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR
 )
 
 // buildCQueueFamilyIndices validates and copies the queue families of a
@@ -295,6 +331,11 @@ func buildCBufferCreateInfo(createInfo *BufferCreateInfo, pinner *runtime.Pinner
 	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
 	cCreateInfo.queueFamilyIndexCount = count
 	cCreateInfo.pQueueFamilyIndices = pIndices
+	if len(createInfo.VideoProfiles) > 0 {
+		if cCreateInfo.pNext, err = buildCVideoProfileList(createInfo.VideoProfiles, pinner); err != nil {
+			return cCreateInfo, err
+		}
+	}
 	return cCreateInfo, nil
 }
 
@@ -319,6 +360,11 @@ func buildCImageCreateInfo(createInfo *ImageCreateInfo, pinner *runtime.Pinner) 
 	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
 	cCreateInfo.queueFamilyIndexCount = count
 	cCreateInfo.pQueueFamilyIndices = pIndices
+	if len(createInfo.VideoProfiles) > 0 {
+		if cCreateInfo.pNext, err = buildCVideoProfileList(createInfo.VideoProfiles, pinner); err != nil {
+			return cCreateInfo, err
+		}
+	}
 	cCreateInfo.initialLayout = C.VkImageLayout(createInfo.InitialLayout)
 	return cCreateInfo, nil
 }
@@ -336,12 +382,6 @@ func CreateBuffer(device Device, createInfo *BufferCreateInfo) (Buffer, error) {
 	// Validate buffer size
 	if createInfo.Size == 0 {
 		return nil, NewValidationError("Size", "buffer size cannot be zero")
-	}
-
-	// Check for reasonable size limits (1GB limit for safety)
-	const maxBufferSize = DeviceSize(1024 * 1024 * 1024)
-	if createInfo.Size > maxBufferSize {
-		return nil, NewValidationError("Size", "buffer size exceeds reasonable limit of 1GB")
 	}
 
 	// Validate usage flags (must have at least one usage bit set)

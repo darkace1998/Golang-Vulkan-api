@@ -308,6 +308,9 @@ type IndexType int32
 const (
 	IndexTypeUint16 IndexType = C.VK_INDEX_TYPE_UINT16
 	IndexTypeUint32 IndexType = C.VK_INDEX_TYPE_UINT32
+
+	// IndexTypeNoneKHR marks acceleration structure geometry without indices.
+	IndexTypeNoneKHR IndexType = C.VK_INDEX_TYPE_NONE_KHR
 )
 
 // CmdDraw records a draw command

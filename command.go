@@ -118,6 +118,10 @@ const (
 	PipelineStageHostBit                         PipelineStageFlags = C.VK_PIPELINE_STAGE_HOST_BIT
 	PipelineStageAllGraphicsBit                  PipelineStageFlags = C.VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
 	PipelineStageAllCommandsBit                  PipelineStageFlags = C.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+
+	// Stages of VK_KHR_acceleration_structure and VK_KHR_ray_tracing_pipeline
+	PipelineStageAccelerationStructureBuildBitKHR PipelineStageFlags = C.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+	PipelineStageRayTracingShaderBitKHR           PipelineStageFlags = C.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
 )
 
 // SemaphoreCreateInfo contains semaphore creation information

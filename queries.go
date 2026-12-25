@@ -7,6 +7,7 @@ package vulkan
 import "C"
 
 import (
+	"runtime"
 	"unsafe"
 )
 
@@ -21,6 +22,16 @@ const (
 	QueryTypeOcclusion          QueryType = C.VK_QUERY_TYPE_OCCLUSION
 	QueryTypePipelineStatistics QueryType = C.VK_QUERY_TYPE_PIPELINE_STATISTICS
 	QueryTypeTimestamp          QueryType = C.VK_QUERY_TYPE_TIMESTAMP
+
+	// QueryTypeResultStatusOnlyKHR queries only report whether a video coding
+	// operation succeeded (see QueryResultWithStatusKHR). They require
+	// QueryPoolCreateInfo.VideoProfile.
+	QueryTypeResultStatusOnlyKHR QueryType = C.VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR
+
+	// QueryTypeVideoEncodeFeedbackKHR queries report where in the buffer the
+	// encoded data is and how large it is. They require
+	// QueryPoolCreateInfo.VideoProfile and VideoEncodeFeedback.
+	QueryTypeVideoEncodeFeedbackKHR QueryType = C.VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR
 )
 
 // QueryPoolCreateFlags represents query pool creation flags
@@ -32,7 +43,26 @@ type QueryPoolCreateInfo struct {
 	QueryType          QueryType
 	QueryCount         uint32
 	PipelineStatistics QueryPipelineStatisticFlags
+
+	// VideoProfile is the profile of the video session the queries are used
+	// with. It is required for the video query types.
+	VideoProfile *VideoProfileInfo
+
+	// VideoEncodeFeedback selects the values each
+	// QueryTypeVideoEncodeFeedbackKHR query writes, in the order of the bits.
+	VideoEncodeFeedback VideoEncodeFeedbackFlags
 }
+
+// QueryResultStatusKHR is the status that QueryResultWithStatusKHR adds to the
+// results of a query. Negative values are errors.
+type QueryResultStatusKHR int32
+
+const (
+	QueryResultStatusErrorKHR                            QueryResultStatusKHR = C.VK_QUERY_RESULT_STATUS_ERROR_KHR
+	QueryResultStatusNotReadyKHR                         QueryResultStatusKHR = C.VK_QUERY_RESULT_STATUS_NOT_READY_KHR
+	QueryResultStatusCompleteKHR                         QueryResultStatusKHR = C.VK_QUERY_RESULT_STATUS_COMPLETE_KHR
+	QueryResultStatusInsufficientBitstreamBufferRangeKHR QueryResultStatusKHR = C.VK_QUERY_RESULT_STATUS_INSUFFICIENT_BITSTREAM_BUFFER_RANGE_KHR
+)
 
 // QueryResultFlags represents query result retrieval flags
 type QueryResultFlags uint32
@@ -49,6 +79,38 @@ const (
 // Query Pool Functions
 // ============================================================================
 
+// buildCQueryPoolCreateInfo converts createInfo; the video structs it chains are
+// pinned.
+func buildCQueryPoolCreateInfo(createInfo *QueryPoolCreateInfo, pinner *runtime.Pinner) (C.VkQueryPoolCreateInfo, error) {
+	var c C.VkQueryPoolCreateInfo
+	c.sType = C.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+	c.flags = C.VkQueryPoolCreateFlags(createInfo.Flags)
+	c.queryType = C.VkQueryType(createInfo.QueryType)
+	c.queryCount = C.uint32_t(createInfo.QueryCount)
+	c.pipelineStatistics = C.VkQueryPipelineStatisticFlags(createInfo.PipelineStatistics)
+
+	if createInfo.VideoProfile != nil {
+		cProfile := newPinned[C.VkVideoProfileInfoKHR](pinner)
+		if err := buildCVideoProfile(createInfo.VideoProfile, pinner, cProfile); err != nil {
+			return c, err
+		}
+		c.pNext = unsafe.Pointer(cProfile)
+	} else if createInfo.QueryType == QueryTypeVideoEncodeFeedbackKHR {
+		return c, NewValidationError("createInfo.VideoProfile", "is required for video encode feedback queries")
+	}
+	if createInfo.QueryType == QueryTypeVideoEncodeFeedbackKHR {
+		if createInfo.VideoEncodeFeedback == 0 {
+			return c, NewValidationError("createInfo.VideoEncodeFeedback", "must select at least one value")
+		}
+		cFeedback := newPinned[C.VkQueryPoolVideoEncodeFeedbackCreateInfoKHR](pinner)
+		cFeedback.sType = C.VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR
+		cFeedback.pNext = c.pNext
+		cFeedback.encodeFeedbackFlags = C.VkVideoEncodeFeedbackFlagsKHR(createInfo.VideoEncodeFeedback)
+		c.pNext = unsafe.Pointer(cFeedback)
+	}
+	return c, nil
+}
+
 // CreateQueryPool creates a query pool for managing a number of queries
 func CreateQueryPool(device Device, createInfo *QueryPoolCreateInfo) (QueryPool, error) {
 	if device == nil {
@@ -61,13 +123,12 @@ func CreateQueryPool(device Device, createInfo *QueryPoolCreateInfo) (QueryPool,
 		return nil, NewValidationError("createInfo.QueryCount", "must be greater than 0")
 	}
 
-	var cCreateInfo C.VkQueryPoolCreateInfo
-	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
-	cCreateInfo.pNext = nil
-	cCreateInfo.flags = C.VkQueryPoolCreateFlags(createInfo.Flags)
-	cCreateInfo.queryType = C.VkQueryType(createInfo.QueryType)
-	cCreateInfo.queryCount = C.uint32_t(createInfo.QueryCount)
-	cCreateInfo.pipelineStatistics = C.VkQueryPipelineStatisticFlags(createInfo.PipelineStatistics)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cCreateInfo, err := buildCQueryPoolCreateInfo(createInfo, &pinner)
+	if err != nil {
+		return nil, err
+	}
 
 	var queryPool C.VkQueryPool
 	result := Result(C.vkCreateQueryPool(C.VkDevice(device), &cCreateInfo, nil, &queryPool))
@@ -105,6 +166,9 @@ func queryValueCount(flags QueryResultFlags) uint64 {
 // that write a single counter per query (occlusion, timestamp). Pipeline
 // statistics queries write one counter per enabled statistic bit and must
 // pass an explicit stride of numStatistics x 4 (or x 8 with QueryResult64Bit).
+// Likewise, video encode feedback queries write one value per selected feedback
+// bit, plus the status, and QueryTypeResultStatusOnlyKHR queries write only the
+// status, so that their stride is 4 (or 8 with QueryResult64Bit).
 //
 // The returned Result is Success or NotReady with a nil error; without
 // QueryResultWait, NotReady means some queries had no results available and
@@ -130,9 +194,14 @@ func GetQueryPoolResults(device Device, queryPool QueryPool, firstQuery, queryCo
 	if flags&QueryResult64Bit != 0 {
 		elemSize = 8
 	}
+	valueSize := elemSize
 	elemSize *= queryValueCount(flags)
 	if stride == 0 {
 		stride = DeviceSize(elemSize)
+	} else if uint64(stride) == valueSize && flags&(QueryResultWithAvailability|QueryResultWithStatusKHR) == QueryResultWithStatusKHR {
+		// QueryTypeResultStatusOnlyKHR queries write the status without a
+		// counter in front of it.
+		elemSize = valueSize
 	}
 	// The spec only requires the last query's data to fit:
 	// dataSize >= (queryCount-1)*stride + <one query's data size>.

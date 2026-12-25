@@ -104,6 +104,9 @@ const (
 	DescriptorTypeUniformBufferDynamic DescriptorType = C.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
 	DescriptorTypeStorageBufferDynamic DescriptorType = C.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
 	DescriptorTypeInputAttachment      DescriptorType = C.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+
+	// DescriptorTypeAccelerationStructureKHR needs VK_KHR_acceleration_structure.
+	DescriptorTypeAccelerationStructureKHR DescriptorType = C.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
 )
 
 // DescriptorPoolCreateFlags represents descriptor pool creation flags
@@ -459,6 +462,9 @@ type WriteDescriptorSet struct {
 	ImageInfo       []DescriptorImageInfo
 	BufferInfo      []DescriptorBufferInfo
 	TexelBufferView []BufferView
+
+	// AccelerationStructures is used with DescriptorTypeAccelerationStructureKHR.
+	AccelerationStructures []AccelerationStructureKHR
 }
 
 // CopyDescriptorSet describes a descriptor set copy operation
@@ -486,6 +492,8 @@ func writeDescriptorCount(write *WriteDescriptorSet) uint32 {
 	case DescriptorTypeUniformBuffer, DescriptorTypeStorageBuffer,
 		DescriptorTypeUniformBufferDynamic, DescriptorTypeStorageBufferDynamic:
 		supplied = len(write.BufferInfo)
+	case DescriptorTypeAccelerationStructureKHR:
+		supplied = len(write.AccelerationStructures)
 	default:
 		return 0 // other types take their data from structs that are not supported here
 	}
@@ -575,6 +583,11 @@ func UpdateDescriptorSets(device Device, writes []WriteDescriptorSet, copies []C
 				}
 				pinner.Pin(&allTexelBufferViews[i][0])
 				cWrites[i].pTexelBufferView = &allTexelBufferViews[i][0]
+			}
+
+			// Acceleration structures are passed in a chained struct.
+			if write.DescriptorType == DescriptorTypeAccelerationStructureKHR {
+				cWrites[i].pNext = buildCWriteAccelerationStructures(write.AccelerationStructures[:write.DescriptorCount], &pinner)
 			}
 		}
 	}

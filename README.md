@@ -33,7 +33,7 @@ This library provides a type-safe Go interface to the Vulkan APIs used by the pr
 - ✅ **Storage Buffers**: Large dataset handling for compute operations
 - ✅ **Dispatch Commands**: Efficient compute work group dispatching
 - ✅ **Ray Tracing**: Ray tracing pipelines and commands (VK_KHR_ray_tracing_pipeline)
-- ✅ **Acceleration Structures**: Create and manage acceleration structures (VK_KHR_acceleration_structure; building them is not implemented yet)
+- ✅ **Acceleration Structures**: Create, build, and update acceleration structures (VK_KHR_acceleration_structure)
 - ✅ **Platform Setup**: Linux, Windows, and macOS setup notes are included
 
 ## Video Codec Support 🎬
@@ -46,7 +46,7 @@ These codecs have ratified extensions for both operations on compatible hardware
 - **H.265 (HEVC)** - VK_KHR_video_encode_h265 & VK_KHR_video_decode_h265
 - **AV1** - VK_KHR_video_encode_av1 & VK_KHR_video_decode_av1
 
-Hardware-accelerated video encoding and decoding is available through Vulkan Video extensions on compatible GPUs and drivers.
+Hardware-accelerated video encoding and decoding is available through Vulkan Video extensions on compatible GPUs and drivers. Reference pictures, parameter sets, and encode rate control are supported for all three codecs; see [Coding a Picture](API_REFERENCE.md#coding-a-picture). Parsing bitstreams is up to the application.
 
 ### Checking Video Codec Support
 
