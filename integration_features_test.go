@@ -498,3 +498,77 @@ func TestIntegrationDebugUtilsAcrossInstances(t *testing.T) {
 		}
 	}
 }
+
+// TestIntegrationExtensionFeatures enables the ray tracing and mesh shader
+// features and uses an object that depends on them. The validation layer reports
+// an error if a feature did not reach the driver.
+func TestIntegrationExtensionFeatures(t *testing.T) {
+	env := setupIntegrationDevice(t)
+	extensions := []string{
+		"VK_KHR_acceleration_structure", "VK_KHR_deferred_host_operations",
+		"VK_KHR_ray_tracing_pipeline", "VK_EXT_mesh_shader",
+	}
+	available, err := EnumerateDeviceExtensionProperties(env.physicalDevice, "")
+	if err != nil {
+		t.Fatalf("EnumerateDeviceExtensionProperties failed: %v", err)
+	}
+	for _, name := range extensions {
+		if !IsExtensionSupported(name, available) {
+			t.Skipf("%s is not supported", name)
+		}
+	}
+
+	device, err := CreateDevice(env.physicalDevice, &DeviceCreateInfo{
+		QueueCreateInfos:            []DeviceQueueCreateInfo{{QueueFamilyIndex: 0, QueuePriorities: []float32{1.0}}},
+		EnabledExtensionNames:       extensions,
+		EnabledVulkan12Features:     &PhysicalDeviceVulkan12Features{BufferDeviceAddress: true},
+		EnabledVulkan13Features:     &PhysicalDeviceVulkan13Features{Maintenance4: true},
+		EnableAccelerationStructure: true,
+		EnableRayTracingPipeline:    true,
+		EnabledMeshShaderFeatures:   &PhysicalDeviceMeshShaderFeaturesEXT{TaskShader: True, MeshShader: True},
+	})
+	if err != nil {
+		t.Fatalf("CreateDevice failed: %v", err)
+	}
+	defer DestroyDevice(device)
+
+	if _, err := LoadRayTracingPipelineFunctions(device); err != nil {
+		t.Errorf("LoadRayTracingPipelineFunctions failed: %v", err)
+	}
+	if _, err := LoadMeshShaderFunctions(device); err != nil {
+		t.Errorf("LoadMeshShaderFunctions failed: %v", err)
+	}
+
+	const size = 4096
+	buffer, err := CreateBuffer(device, &BufferCreateInfo{
+		Size:  size,
+		Usage: BufferUsageAccelerationStructureStorageBitKHR | BufferUsageShaderDeviceAddressBit,
+	})
+	if err != nil {
+		t.Fatalf("CreateBuffer failed: %v", err)
+	}
+	defer DestroyBuffer(device, buffer)
+	requirements := GetBufferMemoryRequirements(device, buffer)
+	memoryType, found := FindMemoryType(GetPhysicalDeviceMemoryProperties(env.physicalDevice), requirements.MemoryTypeBits, MemoryPropertyDeviceLocalBit)
+	if !found {
+		t.Fatal("no device-local memory type")
+	}
+	memory, err := AllocateMemory(device, &MemoryAllocateInfo{
+		AllocationSize: requirements.Size, MemoryTypeIndex: memoryType, Flags: MemoryAllocateDeviceAddressBit,
+	})
+	if err != nil {
+		t.Fatalf("AllocateMemory failed: %v", err)
+	}
+	defer FreeMemory(device, memory)
+	if err := BindBufferMemory(device, buffer, memory, 0); err != nil {
+		t.Fatalf("BindBufferMemory failed: %v", err)
+	}
+
+	structure, err := CreateAccelerationStructureKHR(device, &AccelerationStructureCreateInfoKHR{
+		Buffer: buffer, Size: size, Type: AccelerationStructureTypeBottomLevelKHR,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccelerationStructureKHR failed: %v", err)
+	}
+	DestroyAccelerationStructureKHR(device, structure)
+}

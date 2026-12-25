@@ -153,11 +153,9 @@ func DestroyAccelerationStructureKHR(device Device, accelerationStructure Accele
 	C.call_vkDestroyAccelerationStructureKHR(funcs.destroy, C.VkDevice(device), C.VkAccelerationStructureKHR(accelerationStructure), nil)
 }
 
-// CmdBuildAccelerationStructuresKHR builds acceleration structures (stubbed implementation).
+// CmdBuildAccelerationStructuresKHR is not implemented: it records nothing, so
+// the contents of acceleration structures stay undefined.
 func CmdBuildAccelerationStructuresKHR(commandBuffer CommandBuffer, infos []AccelerationStructureBuildGeometryInfoKHR) {
-	if commandBuffer == nil {
-		return
-	}
 	// Note: Fully implementing this requires mapping VkAccelerationStructureBuildGeometryInfoKHR and its geometry slices.
-	// For now, this is a stub.
+	// AccelerationStructureBuildGeometryInfoKHR is an empty placeholder until then.
 }

@@ -33,7 +33,7 @@ This library provides a type-safe Go interface to the Vulkan APIs used by the pr
 - ✅ **Storage Buffers**: Large dataset handling for compute operations
 - ✅ **Dispatch Commands**: Efficient compute work group dispatching
 - ✅ **Ray Tracing**: Ray tracing pipelines and commands (VK_KHR_ray_tracing_pipeline)
-- ✅ **Acceleration Structures**: Create and manage acceleration structures (VK_KHR_acceleration_structure)
+- ✅ **Acceleration Structures**: Create and manage acceleration structures (VK_KHR_acceleration_structure; building them is not implemented yet)
 - ✅ **Platform Setup**: Linux, Windows, and macOS setup notes are included
 
 ## Video Codec Support 🎬
@@ -69,6 +69,22 @@ See `examples/video/main.go` for a working example that detects and displays sup
 **Note**: Actual hardware support depends on your GPU model and driver version. Extension availability does not guarantee hardware acceleration.
 
 ## Vulkan 1.3 Features
+
+These features must be supported by the device and enabled when creating it:
+```go
+supported, err := vulkan.GetPhysicalDeviceVulkanFeatures(physicalDevice)
+if err != nil || !supported.Vulkan13.DynamicRendering || !supported.Vulkan13.Synchronization2 {
+    log.Fatal("Required Vulkan 1.3 features are not supported")
+}
+
+device, err := vulkan.CreateDevice(physicalDevice, &vulkan.DeviceCreateInfo{
+    QueueCreateInfos: queueCreateInfos,
+    EnabledVulkan13Features: &vulkan.PhysicalDeviceVulkan13Features{
+        DynamicRendering: true,
+        Synchronization2: true,
+    },
+})
+```
 
 ### Dynamic Rendering
 Replace traditional render passes with flexible dynamic rendering:
@@ -129,8 +145,9 @@ vulkan.CmdSetDepthCompareOp(commandBuffer, vulkan.CompareOpLess)
 Associate application data with Vulkan objects:
 ```go
 slot, err := vulkan.CreatePrivateDataSlot(device, &vulkan.PrivateDataSlotCreateInfo{})
-err = vulkan.SetPrivateData(device, vulkan.ObjectTypeBuffer, uint64(buffer), slot, myData)
-retrievedData := vulkan.GetPrivateData(device, vulkan.ObjectTypeBuffer, uint64(buffer), slot)
+handle := uint64(uintptr(unsafe.Pointer(buffer)))
+err = vulkan.SetPrivateData(device, vulkan.ObjectTypeBuffer, handle, slot, myData)
+retrievedData := vulkan.GetPrivateData(device, vulkan.ObjectTypeBuffer, handle, slot)
 ```
 
 ### Maintenance4
@@ -372,15 +389,15 @@ vulkan.Version14  // Vulkan 1.4 (when available)
 ### Error Handling
 
 ```go
-result := vulkan.SomeFunction()
-if result != vulkan.Success {
-    fmt.Printf("Error: %s\n", result.Error())
-}
+buffer, err := vulkan.CreateBuffer(device, createInfo)
 
-// Or for functions that return (value, error)
-value, err := vulkan.SomeOtherFunction()
-if err != nil {
-    fmt.Printf("Error: %v\n", err)
+var validationErr *vulkan.ValidationError
+var vulkanErr *vulkan.VulkanError
+switch {
+case errors.As(err, &validationErr):
+    fmt.Printf("Invalid %s: %s\n", validationErr.Field, validationErr.Reason)
+case errors.As(err, &vulkanErr):
+    fmt.Printf("%s failed: %v\n", vulkanErr.Operation, vulkanErr.Result)
 }
 ```
 

@@ -55,7 +55,7 @@
 
 - [x] **Add a "Getting Started" tutorial** — A step-by-step guide for new users that walks through instance creation → device selection → memory allocation → command buffer → first draw/compute dispatch.
 - [x] **Add inline doc comments on all exported types and functions** — Some exported symbols (e.g., in `queries.go`, `swapchain.go`, `misc.go`) lack Go doc comments.
-- [x] **Document thread safety guarantees** — Video codec functions require single-threaded loading (`LoadVideoDeviceFunctions`); document which API functions are safe for concurrent use.
+- [x] **Document thread safety guarantees** — Document which API functions are safe for concurrent use.
 - [x] **Document error recovery patterns** — Show idiomatic Go patterns for handling `VulkanError` vs. `ValidationError`, including retry logic for transient failures like `VK_ERROR_DEVICE_LOST`.
 - [x] **Add a performance tuning guide** — Tips for AI/ML compute workloads: batch size, memory alignment, queue family selection, timeline semaphore usage.
 - [x] **Document Vulkan 1.4 readiness** — `types.go` defines `Version14`; document which 1.4 features are ready and which are planned.
@@ -76,11 +76,11 @@
 ## Build & CI/CD
 
 - [x] **Add CI test job** — The current GitHub Actions workflow (`golangci-lint.yml`) only lints; add a job that runs `go test ./...` on Ubuntu.
-- [ ] **Add multi-platform CI** — Test builds on Windows and macOS runners in addition to Ubuntu to catch platform-specific CGO issues early.
+- [ ] **Add multi-platform CI** — Windows is cross-compiled on Ubuntu with MinGW-w64. Still missing: running the tests on Windows, and building on macOS.
 - [x] **Add a CI job with `lavapipe`** — Install Mesa's software Vulkan driver in CI to run integration tests that need a Vulkan instance.
-- [ ] **Pin golangci-lint version in CI** — Currently uses `latest`; pin to a specific version for reproducible builds.
-- [ ] **Add a build matrix for Go versions** — Test against Go 1.22 and the latest stable Go release.
-- [ ] **Add `go vet` to the CI pipeline** — Runs additional static analysis beyond `golangci-lint`.
+- [x] **Pin golangci-lint version in CI** — The workflow uses a fixed version for reproducible builds.
+- [x] **Add a build matrix for Go versions** — Test against Go 1.22 and the latest stable Go release.
+- [x] **Add `go vet` to the CI pipeline** — Runs additional static analysis beyond `golangci-lint`.
 
 ---
 
@@ -92,6 +92,7 @@
 - [x] **Add subpass dependency support** — `SubpassDependency` is defined and subpass dependency chains and self-dependencies are demonstrated in the `subpass_dependencies` example.
 - [x] **Complete surface/WSI integration** — Surface creation functions (`vkCreateXlibSurfaceKHR`, `vkCreateWin32SurfaceKHR`, `vkCreateMetalSurfaceEXT`) are wrapped with appropriate CGO build tags for Linux, Windows, and Darwin. (Wrappers for `vkGetRenderAreaGranularity`, `vkGetDeviceMemoryCommitment`, `vkGetImageSubresourceLayout` are completed).
 - [x] **Add ray tracing extension support** — `VK_KHR_ray_tracing_pipeline` and acceleration structure extensions for modern GPU ray tracing.
+- [ ] **Build acceleration structures** — `CmdBuildAccelerationStructuresKHR` is a stub; it needs the geometry types, build sizes, and device addresses of acceleration structures.
 - [x] **Add `VK_EXT_mesh_shader` support** — Mesh and task shader pipeline stages for advanced geometry processing.
 
 ---

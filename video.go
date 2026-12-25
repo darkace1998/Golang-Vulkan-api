@@ -29,12 +29,11 @@ static VkExtensionProperties stdHeaderH265Encode(void) {
 // Function pointers for video KHR extension functions
 // These need to be loaded dynamically at runtime.
 //
-// IMPORTANT: These are global static pointers and NOT thread-safe during loading.
-// LoadVideoInstanceFunctions/LoadVideoDeviceFunctions must be called from a single
-// thread during initialization before any concurrent video API usage.
+// IMPORTANT: These are global static pointers. The Go loaders serialize writes with a
+// mutex, but the wrappers read them without locking, so loading must have succeeded
+// before any concurrent video API usage.
 //
 // NOTE: Only one Vulkan instance/device with video support is supported at a time.
-// Calling the load functions multiple times will overwrite previous function pointers.
 // Per-device function pointers are not currently supported.
 static PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR pfn_vkGetPhysicalDeviceVideoCapabilitiesKHR = NULL;
 static PFN_vkCreateVideoSessionKHR pfn_vkCreateVideoSessionKHR = NULL;

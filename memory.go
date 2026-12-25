@@ -50,6 +50,12 @@ const (
 	BufferUsageVertexBufferBit        BufferUsageFlags = C.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
 	BufferUsageIndirectBufferBit      BufferUsageFlags = C.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 	BufferUsageShaderDeviceAddressBit BufferUsageFlags = C.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+
+	// Usages for ray tracing (VK_KHR_acceleration_structure and
+	// VK_KHR_ray_tracing_pipeline)
+	BufferUsageAccelerationStructureBuildInputReadOnlyBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+	BufferUsageAccelerationStructureStorageBitKHR            BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+	BufferUsageShaderBindingTableBitKHR                      BufferUsageFlags = C.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
 )
 
 // SharingMode represents resource sharing mode

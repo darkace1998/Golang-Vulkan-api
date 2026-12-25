@@ -40,6 +40,20 @@ type DeviceCreateInfo struct {
 	// (DynamicRendering), private data slots (PrivateData) and the
 	// GetDevice*MemoryRequirements functions (Maintenance4).
 	EnabledVulkan13Features *PhysicalDeviceVulkan13Features
+
+	// EnableAccelerationStructure enables the accelerationStructure feature of
+	// VK_KHR_acceleration_structure. The extension also requires
+	// VK_KHR_deferred_host_operations and the BufferDeviceAddress feature.
+	EnableAccelerationStructure bool
+
+	// EnableRayTracingPipeline enables the rayTracingPipeline feature of
+	// VK_KHR_ray_tracing_pipeline, which requires
+	// VK_KHR_acceleration_structure.
+	EnableRayTracingPipeline bool
+
+	// EnabledMeshShaderFeatures enables features of VK_EXT_mesh_shader. It is
+	// required for the CmdDrawMeshTasks functions.
+	EnabledMeshShaderFeatures *PhysicalDeviceMeshShaderFeaturesEXT
 }
 
 // PhysicalDeviceFeatures contains physical device features
@@ -251,6 +265,86 @@ func validateDeviceLayersAndExtensions(createInfo *DeviceCreateInfo) error {
 	return nil
 }
 
+// buildFeatureChain converts the optional feature structs of a device create
+// info to a pNext chain in C memory. The result must be released with
+// freeFeatureChain, even if an error is returned.
+func buildFeatureChain(createInfo *DeviceCreateInfo) (*C.VkBaseOutStructure, error) {
+	enabledVulkan12 := createInfo.EnabledVulkan12Features
+	if createInfo.EnableTimelineSemaphores && enabledVulkan12 != nil {
+		// The standalone timeline struct and the Vulkan 1.2 struct must not
+		// both be chained, so merge the request.
+		merged := *enabledVulkan12
+		merged.TimelineSemaphore = true
+		enabledVulkan12 = &merged
+	}
+
+	var chain *C.VkBaseOutStructure
+	ok := true
+	if createInfo.EnableTimelineSemaphores && enabledVulkan12 == nil {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceTimelineSemaphoreFeatures{
+			sType:             C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+			timelineSemaphore: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnabledVulkan11Features != nil {
+		ok = ok && chainFeatures(&chain, createInfo.EnabledVulkan11Features.toC())
+	}
+	if enabledVulkan12 != nil {
+		ok = ok && chainFeatures(&chain, enabledVulkan12.toC())
+	}
+	if createInfo.EnabledVulkan13Features != nil {
+		ok = ok && chainFeatures(&chain, createInfo.EnabledVulkan13Features.toC())
+	}
+	if createInfo.EnableAccelerationStructure {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceAccelerationStructureFeaturesKHR{
+			sType:                 C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+			accelerationStructure: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnableRayTracingPipeline {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceRayTracingPipelineFeaturesKHR{
+			sType:              C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+			rayTracingPipeline: C.VK_TRUE,
+		})
+	}
+	if f := createInfo.EnabledMeshShaderFeatures; f != nil {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceMeshShaderFeaturesEXT{
+			sType:                                  C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+			taskShader:                             C.VkBool32(f.TaskShader),
+			meshShader:                             C.VkBool32(f.MeshShader),
+			multiviewMeshShader:                    C.VkBool32(f.MultiviewMeshShader),
+			primitiveFragmentShadingRateMeshShader: C.VkBool32(f.PrimitiveFragmentShadingRateMeshShader),
+			meshShaderQueries:                      C.VkBool32(f.MeshShaderQueries),
+		})
+	}
+	if !ok {
+		return chain, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for device features")
+	}
+	return chain, nil
+}
+
+// chainFeatures copies a feature struct, which must have a nil pNext, to C
+// memory and prepends it to the chain. It returns false if out of memory.
+func chainFeatures[T any](chain **C.VkBaseOutStructure, features T) bool {
+	p := C.malloc(C.size_t(unsafe.Sizeof(features)))
+	if p == nil {
+		return false
+	}
+	*(*T)(p) = features
+	base := (*C.VkBaseOutStructure)(p)
+	base.pNext = *chain
+	*chain = base
+	return true
+}
+
+func freeFeatureChain(chain *C.VkBaseOutStructure) {
+	for chain != nil {
+		next := chain.pNext
+		C.free(unsafe.Pointer(chain))
+		chain = next
+	}
+}
+
 // CreateDevice creates a logical device
 func CreateDevice(physicalDevice PhysicalDevice, createInfo *DeviceCreateInfo) (Device, error) {
 	if err := validateDeviceCreateInfo(physicalDevice, createInfo); err != nil {
@@ -273,55 +367,12 @@ func CreateDevice(physicalDevice PhysicalDevice, createInfo *DeviceCreateInfo) (
 
 	// Optional feature structs chained via pNext, allocated in C memory like
 	// the rest of the create info.
-	enabledVulkan12 := createInfo.EnabledVulkan12Features
-	if createInfo.EnableTimelineSemaphores && enabledVulkan12 != nil {
-		// The standalone timeline struct and the Vulkan 1.2 struct must not
-		// both be chained, so merge the request.
-		merged := *enabledVulkan12
-		merged.TimelineSemaphore = true
-		enabledVulkan12 = &merged
+	featureChain, err := buildFeatureChain(createInfo)
+	defer freeFeatureChain(featureChain)
+	if err != nil {
+		return nil, err
 	}
-	if createInfo.EnableTimelineSemaphores && enabledVulkan12 == nil {
-		cTimelineFeatures := (*C.VkPhysicalDeviceTimelineSemaphoreFeatures)(C.calloc(1, C.sizeof_VkPhysicalDeviceTimelineSemaphoreFeatures))
-		if cTimelineFeatures == nil {
-			return nil, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for timeline semaphore features")
-		}
-		defer C.free(unsafe.Pointer(cTimelineFeatures))
-		cTimelineFeatures.sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES
-		cTimelineFeatures.timelineSemaphore = C.VK_TRUE
-		cTimelineFeatures.pNext = unsafe.Pointer(cCreateInfoPtr.pNext)
-		cCreateInfoPtr.pNext = unsafe.Pointer(cTimelineFeatures)
-	}
-	if createInfo.EnabledVulkan11Features != nil {
-		cFeatures := (*C.VkPhysicalDeviceVulkan11Features)(C.malloc(C.sizeof_VkPhysicalDeviceVulkan11Features))
-		if cFeatures == nil {
-			return nil, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for Vulkan 1.1 features")
-		}
-		defer C.free(unsafe.Pointer(cFeatures))
-		*cFeatures = createInfo.EnabledVulkan11Features.toC()
-		cFeatures.pNext = unsafe.Pointer(cCreateInfoPtr.pNext)
-		cCreateInfoPtr.pNext = unsafe.Pointer(cFeatures)
-	}
-	if enabledVulkan12 != nil {
-		cFeatures := (*C.VkPhysicalDeviceVulkan12Features)(C.malloc(C.sizeof_VkPhysicalDeviceVulkan12Features))
-		if cFeatures == nil {
-			return nil, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for Vulkan 1.2 features")
-		}
-		defer C.free(unsafe.Pointer(cFeatures))
-		*cFeatures = enabledVulkan12.toC()
-		cFeatures.pNext = unsafe.Pointer(cCreateInfoPtr.pNext)
-		cCreateInfoPtr.pNext = unsafe.Pointer(cFeatures)
-	}
-	if createInfo.EnabledVulkan13Features != nil {
-		cFeatures := (*C.VkPhysicalDeviceVulkan13Features)(C.malloc(C.sizeof_VkPhysicalDeviceVulkan13Features))
-		if cFeatures == nil {
-			return nil, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for Vulkan 1.3 features")
-		}
-		defer C.free(unsafe.Pointer(cFeatures))
-		*cFeatures = createInfo.EnabledVulkan13Features.toC()
-		cFeatures.pNext = unsafe.Pointer(cCreateInfoPtr.pNext)
-		cCreateInfoPtr.pNext = unsafe.Pointer(cFeatures)
-	}
+	cCreateInfoPtr.pNext = unsafe.Pointer(featureChain)
 
 	// Queue create infos - allocate in C memory
 	var cQueueCreateInfosPtr *C.VkDeviceQueueCreateInfo

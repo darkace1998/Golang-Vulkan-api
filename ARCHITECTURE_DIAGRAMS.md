@@ -284,7 +284,7 @@ Source Code                   Vulkan Driver
         │                   │                   │
         ↓                   ↓                   ↓
     ┌────────────────────────────────────────────┐
-    │ INITIALIZATION PHASE (Must be single-threaded)
+    │ INITIALIZATION PHASE (Loaders are guarded by a mutex)
     │
     │  LoadVideoInstanceFunctions(instance)
     │        ↓
@@ -311,7 +311,7 @@ Source Code                   Vulkan Driver
     │  - Call wrapper functions
     │  - Use video APIs
     │
-    │ IMPORTANT: Don't call Load* functions again!
+    │ IMPORTANT: Start it only after Load* returned true
     └────────────────────────────────────────────┘
             ↓
     ┌───────────────────────────────────────────────┐

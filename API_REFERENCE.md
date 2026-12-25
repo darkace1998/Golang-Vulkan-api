@@ -18,7 +18,6 @@ This document provides a reference for the exported functions in the Vulkan Go b
 - [Swapchain Management](#swapchain-management)
 - [Pipeline Management](#pipeline-management)
 - [Descriptor Management](#descriptor-management)
-- [Ray Tracing Management](#ray-tracing-management)
 - [Command Recording](#command-recording)
 - [Compute Pipeline Management](#compute-pipeline-management)
 - [Video Codec Support](#video-codec-support)
@@ -56,6 +55,9 @@ This document provides a reference for the exported functions in the Vulkan Go b
 ### Instance Creation/Destruction
 - `CreateInstance(createInfo *InstanceCreateInfo) (Instance, error)` - Create Vulkan instance
 - `DestroyInstance(instance Instance)` - Destroy Vulkan instance
+- `EnumerateInstanceVersion() (Version, error)` - Query the Vulkan version supported by the loader
+
+`InstanceCreateInfo.Flags` accepts `InstanceCreateEnumeratePortabilityBitKHR`, which is required for portability drivers such as MoltenVK.
 
 ### Debug Utilities
 - `LoadDebugUtilsFunctions(instance Instance)` - Load VK_EXT_debug_utils functions
@@ -82,13 +84,16 @@ This document provides a reference for the exported functions in the Vulkan Go b
 - `EnumerateDeviceExtensionProperties(physicalDevice PhysicalDevice, layerName string) ([]ExtensionProperties, error)` - List device extensions
 
 - `EnumeratePhysicalDeviceGroups(instance Instance) ([]PhysicalDeviceGroupProperties, error)` - EnumeratePhysicalDeviceGroups enumerates physical device groups for multi-GPU
+- `GetPhysicalDeviceVulkanFeatures(physicalDevice PhysicalDevice) (PhysicalDeviceVulkanFeatures, error)` - Query the Vulkan 1.1, 1.2, and 1.3 features supported by the device
 - `GetPhysicalDeviceFeatures2(physicalDevice PhysicalDevice) (PhysicalDeviceFeatures, error)` - GetPhysicalDeviceFeatures2 gets extended physical device features (Vulkan 1.1+)
 ## Device Management
 
-- `CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createInfos []GraphicsPipelineCreateInfo) ([]Pipeline, error)` - CreateGraphicsPipelines creates graphics pipelines
+- `CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createInfos []GraphicsPipelineCreateInfo) ([]Pipeline, error)` - CreateGraphicsPipelines creates graphics pipelines. Set `RenderingInfo` and leave `RenderPass` nil for dynamic rendering
 ### Device Creation/Destruction
 - `CreateDevice(physicalDevice PhysicalDevice, createInfo *DeviceCreateInfo) (Device, error)` - Create logical device
 - `DestroyDevice(device Device)` - Destroy logical device
+
+Enable features with `DeviceCreateInfo.EnabledFeatures`, `EnabledVulkan11Features`, `EnabledVulkan12Features`, and `EnabledVulkan13Features`. Use `EnableAccelerationStructure`, `EnableRayTracingPipeline`, and `EnabledMeshShaderFeatures` for the features of those extensions.
 
 ### Queue Management
 - `GetDeviceQueue(device Device, queueFamilyIndex, queueIndex uint32) Queue` - Get device queue
@@ -102,6 +107,9 @@ This document provides a reference for the exported functions in the Vulkan Go b
 - `DestroyBuffer(device Device, buffer Buffer)` - Destroy buffer
 - `GetBufferMemoryRequirements(device Device, buffer Buffer) MemoryRequirements` - Get buffer memory requirements
 - `BindBufferMemory(device Device, buffer Buffer, memory DeviceMemory, memoryOffset DeviceSize) error` - Bind buffer memory
+- `GetBufferDeviceAddress(device Device, buffer Buffer) DeviceAddress` - Get the address of a buffer. Requires the `BufferDeviceAddress` feature, `BufferUsageShaderDeviceAddressBit`, and memory allocated with `MemoryAllocateDeviceAddressBit` in `MemoryAllocateInfo.Flags`
+
+Buffers and images with `SharingModeConcurrent` need at least two entries in `QueueFamilyIndices`.
 
 - `CopyDataToStagingBuffer(stagingBuffer *StagingBuffer, data []byte) error` - CopyDataToStagingBuffer copies data to a staging buffer
 - `CreateBufferView(device Device, createInfo *BufferViewCreateInfo) (BufferView, error)` - CreateBufferView creates a buffer view
@@ -357,10 +365,10 @@ This document provides a reference for the exported functions in the Vulkan Go b
 - `LoadRayTracingPipelineFunctions(device Device) (*RayTracingFunctions, error)` - Resolves and caches the device-level ray tracing functions for this device. Multi-device applications must use the returned RayTracingFunctions methods; the package-level CmdTraceRaysKHR dispatches via the first loaded device.
 - `CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, createInfos []RayTracingPipelineCreateInfoKHR) ([]Pipeline, error)` - Create ray tracing pipelines.
 - `CmdTraceRaysKHR(commandBuffer CommandBuffer, raygen, miss, hit, callable *StridedDeviceAddressRegionKHR, width, height, depth uint32)` - Dispatch a ray tracing grid.
-- `LoadAccelerationStructureFunctions(device Device)` - Load the device-level acceleration structure functions.
+- `LoadAccelerationStructureFunctions(device Device)` - Load the device-level acceleration structure functions. Optional: they are loaded on first use.
 - `CreateAccelerationStructureKHR(device Device, createInfo *AccelerationStructureCreateInfoKHR) (AccelerationStructureKHR, error)` - Create an acceleration structure.
 - `DestroyAccelerationStructureKHR(device Device, accelerationStructure AccelerationStructureKHR)` - Destroy an acceleration structure.
-- `CmdBuildAccelerationStructuresKHR(commandBuffer CommandBuffer, infos []AccelerationStructureBuildGeometryInfoKHR)` - Build acceleration structures.
+- `CmdBuildAccelerationStructuresKHR(commandBuffer CommandBuffer, infos []AccelerationStructureBuildGeometryInfoKHR)` - **Not implemented**: records nothing.
 
 ## Video Codec Support
 
@@ -387,6 +395,7 @@ Supported video codec extensions:
 - `LoadVideoDeviceFunctions(device Device) bool` - LoadVideoDeviceFunctions loads video device functions
 - `LoadVideoFormatFunctions(instance Instance) bool` - LoadVideoFormatFunctions loads video format query functions
 - `LoadVideoInstanceFunctions(instance Instance) bool` - LoadVideoInstanceFunctions loads video instance functions
+- `ResetVideoFormatFunctions()` - ResetVideoFormatFunctions resets the format function loader
 - `ResetVideoDeviceFunctions()` - ResetVideoDeviceFunctions resets the device function loader
 - `ResetVideoInstanceFunctions()` - ResetVideoInstanceFunctions resets the instance function loader
 - `YUVFormatToVulkanFormat(yuvFormat YUVFormat) Format` - YUVFormatToVulkanFormat converts a YUV format to the corresponding Vulkan format
@@ -399,7 +408,8 @@ Supported video codec extensions:
 #### Video Session Management
 - `CreateVideoSession(device Device, createInfo *VideoSessionCreateInfo) (VideoSession, error)` - Create video session for encoding/decoding
 - `DestroyVideoSession(device Device, videoSession VideoSession)` - Destroy video session
-- `GetVideoSessionMemoryRequirements(device Device, videoSession VideoSession) ([]MemoryRequirements, error)` - Get memory requirements for video session
+- `GetVideoSessionMemoryBindRequirements(device Device, videoSession VideoSession) ([]VideoSessionMemoryRequirements, error)` - Get the memory requirements and bind index of each memory binding of a video session
+- `GetVideoSessionMemoryRequirements(device Device, videoSession VideoSession) ([]MemoryRequirements, error)` - Get memory requirements for video session (deprecated: drops the bind indices)
 - `BindVideoSessionMemory(device Device, videoSession VideoSession, bindInfos []VideoBindMemoryInfo) error` - Bind memory to video session
 - `CreateVideoSessionParameters(device Device, createInfo *VideoSessionParametersCreateInfo) (VideoSessionParameters, error)` - Create video session parameters
 - `DestroyVideoSessionParameters(device Device, videoSessionParameters VideoSessionParameters)` - Destroy video session parameters
@@ -424,11 +434,11 @@ Supported video codec extensions:
 - `DefaultH265EncodeSessionCreateInfo(width, height uint32) *H265EncodeSessionCreateInfo` - DefaultH265EncodeSessionCreateInfo returns a default H.265 encode session configuration
 - `UpdateVideoSessionParameters(device Device, videoSessionParameters VideoSessionParameters, updateInfo *VideoSessionParametersUpdateInfo) error` - UpdateVideoSessionParameters updates video session parameters
 #### Video Coding Commands
-- `CmdBeginVideoCoding(commandBuffer CommandBuffer, beginInfo *VideoBeginCodingInfo)` - Begin video coding operations
-- `CmdEndVideoCoding(commandBuffer CommandBuffer)` - End video coding operations
-- `CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCodingControlInfo)` - Control video coding operations
-- `CmdDecodeVideo(commandBuffer CommandBuffer, decodeInfo *VideoDecodeInfo)` - Perform video decode operation
-- `CmdEncodeVideo(commandBuffer CommandBuffer, encodeInfo *VideoEncodeInfo)` - Perform video encode operation
+- `CmdBeginVideoCoding(commandBuffer CommandBuffer, beginInfo *VideoBeginCodingInfo) error` - Begin video coding operations
+- `CmdEndVideoCoding(commandBuffer CommandBuffer) error` - End video coding operations
+- `CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCodingControlInfo) error` - Control video coding operations
+- `CmdDecodeVideo(commandBuffer CommandBuffer, decodeInfo *VideoDecodeInfo) error` - Perform video decode operation
+- `CmdEncodeVideo(commandBuffer CommandBuffer, encodeInfo *VideoEncodeInfo) error` - Perform video encode operation
 
 ### Video Types and Constants
 
@@ -570,7 +580,7 @@ if vulkan.IsExtensionSupported(vulkan.ExtensionNameVideoDecodeH264, extensions) 
 - `ReportLeaks() string` - Return a formatted string containing information about any un-freed resources
 
 ### Version and Feature Queries
-- `GetAPIVersion() Version` - Get supported API version
+- `GetAPIVersion() Version` - Get the Vulkan version supported by the loader; see also `EnumerateInstanceVersion`
 - `IsExtensionSupported(extensionName string, availableExtensions []ExtensionProperties) bool` - Check extension support
 - `IsLayerSupported(layerName string, availableLayers []LayerProperties) bool` - Check layer support
 
@@ -579,7 +589,6 @@ if vulkan.IsExtensionSupported(vulkan.ExtensionNameVideoDecodeH264, extensions) 
 - `CreateWaylandSurfaceKHR(instance Instance, createInfo *WaylandSurfaceCreateInfoKHR) (Surface, error)` - Create Wayland surface (Linux)
 - `CreateWin32SurfaceKHR(instance Instance, createInfo *Win32SurfaceCreateInfoKHR) (Surface, error)` - Create Win32 surface (Windows)
 - `CreateMetalSurfaceEXT(instance Instance, createInfo *MetalSurfaceCreateInfoEXT) (Surface, error)` - Create Metal surface (macOS/iOS)
-- `CreateXcbSurfaceKHR(instance Instance, connection unsafe.Pointer, window uint32) (Surface, error)` - Create XCB surface (Linux)
 - `GetRenderAreaGranularity(device Device, renderPass RenderPass) Extent2D` - Get render area granularity
 - `GetDeviceMemoryCommitment(device Device, memory DeviceMemory) DeviceSize` - Query device memory commitment
 - `IsErrorSurfaceLost(err error) bool` - Check if an error indicates that the Vulkan surface has been lost
@@ -713,16 +722,3 @@ if vulkan.IsExtensionSupported(vulkan.ExtensionNameVideoDecodeH264, extensions) 
 *   **`vulkan.CmdWriteTimestamp`**: Writes a device timestamp into a query object.
 *   **`vulkan.CmdCopyQueryPoolResults`**: Copies the results of queries in a query pool to a buffer object.
 *   **`vulkan.ResetQueryPool`**: Resets a range of queries in a query pool on the host (Vulkan 1.2+).
-
-## Ray Tracing Management
-
-### Acceleration Structures
-- `LoadAccelerationStructureFunctions(device Device)` - Load device-level acceleration structure functions
-- `CreateAccelerationStructureKHR(device Device, createInfo *AccelerationStructureCreateInfoKHR) (AccelerationStructureKHR, error)` - Create a new acceleration structure
-- `DestroyAccelerationStructureKHR(device Device, accelerationStructure AccelerationStructureKHR)` - Destroy an acceleration structure
-- `CmdBuildAccelerationStructuresKHR(commandBuffer CommandBuffer, infos []AccelerationStructureBuildGeometryInfoKHR)` - Build acceleration structures
-
-### Ray Tracing Pipelines
-- `LoadRayTracingPipelineFunctions(device Device) (*RayTracingFunctions, error)` - Load and cache device-level ray tracing pipeline functions for this device
-- `CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, createInfos []RayTracingPipelineCreateInfoKHR) ([]Pipeline, error)` - Create ray tracing pipelines
-- `CmdTraceRaysKHR(commandBuffer CommandBuffer, raygen, miss, hit, callable *StridedDeviceAddressRegionKHR, width, height, depth uint32)` - Execute a ray tracing operation

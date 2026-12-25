@@ -50,7 +50,7 @@ go build -tags vk_no_wayland ./...  # skip only the Wayland backend
 ```
 
 ### Windows
-Not reverified in the current repo state. Uses the Vulkan SDK and `vulkan-1.lib`:
+Cross-compiled in CI with MinGW-w64, but not run on Windows. Uses the Vulkan SDK and `vulkan-1.lib`:
 ```cmd
 # Install Vulkan SDK from https://vulkan.lunarg.com/
 # Make sure vulkan-1.lib is in your library path
@@ -66,13 +66,23 @@ go build
 ### macOS
 Not reverified in the current repo state. Uses pkg-config with MoltenVK support:
 ```bash
-# Install Vulkan SDK with MoltenVK
-# Install pkg-config if needed
-brew install pkg-config
+brew install vulkan-headers vulkan-loader molten-vk pkg-config
 
 # Build
 go build
 ```
+
+MoltenVK is a portability driver, which Vulkan loaders 1.3.216 and later only
+report if the instance asks for it. Without the following settings,
+`CreateInstance` fails with `VK_ERROR_INCOMPATIBLE_DRIVER`:
+```go
+instance, err := vulkan.CreateInstance(&vulkan.InstanceCreateInfo{
+	Flags:                 vulkan.InstanceCreateEnumeratePortabilityBitKHR,
+	EnabledExtensionNames: []string{"VK_KHR_portability_enumeration"},
+})
+```
+Enable `VK_KHR_portability_subset` on the device if it is among the extensions
+returned by `EnumerateDeviceExtensionProperties`.
 
 ### Other Unix Systems
 Not reverified in the current repo state. Uses pkg-config as the fallback:
@@ -84,7 +94,10 @@ go build
 
 ## Testing Multiplatform Support
 
-Run the following commands to validate additional targets:
+Run the following commands to validate additional targets. Cross-compiling
+requires a C cross-compiler (`CC`) and the Vulkan headers and import library for
+the target; see the `windows` job in `.github/workflows/test.yml` for a complete
+Windows setup on Linux:
 ```bash
 # Linux (amd64)
 CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build ./...
@@ -99,8 +112,8 @@ CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build ./...
 CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build ./...
 ```
 
-This remains a documentation/example check; only the Linux build/test/race path has been verified in the current repo state.
+Only Linux is built and tested in CI; Windows is cross-compiled without running the tests.
 
 ## Documentation Gaps
 
-Cross-platform verification is still incomplete. Windows, macOS, and other Unix-like platforms should be revalidated before this guide is treated as fully current.
+Cross-platform verification is still incomplete. Running on Windows, and building on macOS and other Unix-like platforms, should be revalidated before this guide is treated as fully current.
