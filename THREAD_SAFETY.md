@@ -4,7 +4,7 @@ This document outlines the thread safety guarantees and host synchronization req
 
 ## General Guarantees
 
-In general, Vulkan handles thread safety internally for most operations, *provided* that you adhere to host synchronization rules. This Go wrapper does not introduce locking mechanisms around core API calls. If the Vulkan spec says a function requires external synchronization (e.g., modifying the same queue from multiple threads without synchronization), you must enforce that synchronization in your Go code using channels, `sync.Mutex`, or other primitives.
+In general, Vulkan handles thread safety internally for most operations, *provided* that you adhere to host synchronization rules. This Go wrapper does not lock around core API calls; only its own bookkeeping (function tables, leak tracker) is guarded by mutexes. If the Vulkan spec says a function requires external synchronization (e.g., modifying the same queue from multiple threads without synchronization), you must enforce that synchronization in your Go code using channels, `sync.Mutex`, or other primitives.
 
 *   **Handle Creation/Destruction:** Functions that create or destroy Vulkan objects (e.g., `CreateBuffer`, `DestroyImage`) are generally thread-safe with respect to the `Device` or `Instance` they belong to, as per the Vulkan specification.
 *   **Object Modification:** Modifying the *same* Vulkan object concurrently from multiple goroutines (e.g., recording to the same `CommandBuffer` simultaneously) requires explicit external synchronization, unless specified otherwise by Vulkan.
@@ -13,17 +13,17 @@ In general, Vulkan handles thread safety internally for most operations, *provid
 
 A critical area of thread safety in this binding concerns the loading of C function pointers for extensions, specifically the video codec extensions (`VK_KHR_video_queue`, etc.).
 
-### Single-Threaded Loading Requirement
+### Loading
 
-*   **NOT Thread-Safe:** Loading video codec functions requires **single-threaded loading**. You **must** call `LoadVideoDeviceFunctions(Device)` and `LoadVideoInstanceFunctions(Instance)` from a single thread before making any video-related API calls.
-*   **Execution:** These loaders set global C function pointers internally. If multiple goroutines attempt to load these concurrently, or if one goroutine loads them while another is making a video API call, it will lead to data races and crashes.
-*   **Limitation:** Because the function pointers are stored globally, only one `Instance` and one `Device` are fully supported for video operations at a time.
+*   **Thread-Safe Loaders:** `LoadVideoInstanceFunctions(Instance)`, `LoadVideoDeviceFunctions(Device)`, and `LoadVideoFormatFunctions(Instance)` can be called from multiple goroutines. Once loading has succeeded, further calls return `true` without loading again; a failed load is retried by the next call.
+*   **Load Before Use:** The loaders set global C function pointers. A goroutine may only make video API calls after a loader call has returned `true`, and that call must happen before the video API calls (e.g., load before starting the goroutines).
+*   **Automatic Unloading:** `DestroyInstance` and `DestroyDevice` drop the function pointers that were loaded from the destroyed object. As required by Vulkan, no other goroutine may be using the object at that time.
+*   **Limitation:** Because the function pointers are stored globally, only one `Instance` and one `Device` are supported for video operations at a time.
 
-### `ResetVideoInstanceFunctions` and `ResetVideoDeviceFunctions`
+### `ResetVideoInstanceFunctions`, `ResetVideoDeviceFunctions`, and `ResetVideoFormatFunctions`
 
-*   **NOT Thread-Safe:** These functions are also **NOT thread-safe**.
-*   **Usage:** They clear the global function pointers, allowing you to load them again for a *different* `Instance` or `Device`.
-*   **Host Synchronization:** You **must** ensure that no goroutine is calling the loaders or executing any video-related API calls while a reset function is being called.
+*   **Usage:** They clear the global function pointers, allowing you to load them again for a *different* `Instance` or `Device` while the previous one still exists.
+*   **Host Synchronization:** You **must** ensure that no goroutine is executing any video-related API calls while a reset function is being called.
 
 ## API Functions Safe for Concurrent Use
 

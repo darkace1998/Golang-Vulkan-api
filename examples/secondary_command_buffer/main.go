@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"unsafe"
 
 	vulkan "github.com/darkace1998/golang-vulkan-api"
 )
@@ -98,25 +99,54 @@ func main() {
 	}
 	secondaryCmdBuffer := secondaryCmdBuffers[0]
 
+	// Buffer the secondary command buffer writes to, so the result can be verified
+	const bufferSize = vulkan.DeviceSize(256)
+	const fillValue = uint32(0xCAFEF00D)
+	buffer, err := vulkan.CreateBuffer(device, &vulkan.BufferCreateInfo{
+		Size:  bufferSize,
+		Usage: vulkan.BufferUsageTransferDstBit,
+	})
+	if err != nil {
+		log.Fatal("Failed to create buffer:", err)
+	}
+	defer vulkan.DestroyBuffer(device, buffer)
+
+	memReqs := vulkan.GetBufferMemoryRequirements(device, buffer)
+	memoryType, found := vulkan.FindMemoryType(vulkan.GetPhysicalDeviceMemoryProperties(physicalDevice), memReqs.MemoryTypeBits,
+		vulkan.MemoryPropertyHostVisibleBit|vulkan.MemoryPropertyHostCoherentBit)
+	if !found {
+		log.Fatal("Failed to find a host-visible memory type")
+	}
+	memory, err := vulkan.AllocateMemory(device, &vulkan.MemoryAllocateInfo{
+		AllocationSize:  memReqs.Size,
+		MemoryTypeIndex: memoryType,
+	})
+	if err != nil {
+		log.Fatal("Failed to allocate memory:", err)
+	}
+	defer vulkan.FreeMemory(device, memory)
+	if err := vulkan.BindBufferMemory(device, buffer, memory, 0); err != nil {
+		log.Fatal("Failed to bind buffer memory:", err)
+	}
+
 	// 7. Record Secondary Command Buffer
-	// In a real application, you'd provide actual RenderPass and Framebuffer objects.
-	// For this example, we provide a valid InheritanceInfo structure but with nil handles.
+	// Secondary command buffers always need an InheritanceInfo. This one runs outside
+	// of a render pass, so no render pass or framebuffer is inherited. To record draw
+	// commands instead, set RenderPass (and optionally Framebuffer) and begin with
+	// CommandBufferUsageRenderPassContinueBit.
 	inheritanceInfo := &vulkan.CommandBufferInheritanceInfo{
-		RenderPass:           vulkan.RenderPass(nil),
-		Subpass:              0,
-		Framebuffer:          vulkan.Framebuffer(nil),
 		OcclusionQueryEnable: false,
 	}
 
 	err = vulkan.BeginCommandBuffer(secondaryCmdBuffer, &vulkan.CommandBufferBeginInfo{
-		Flags:           vulkan.CommandBufferUsageOneTimeSubmitBit | vulkan.CommandBufferUsageRenderPassContinueBit,
+		Flags:           vulkan.CommandBufferUsageOneTimeSubmitBit,
 		InheritanceInfo: inheritanceInfo,
 	})
 	if err != nil {
 		log.Fatal("Failed to begin secondary command buffer:", err)
 	}
 
-	// (Record rendering commands here: e.g., CmdBindPipeline, CmdDraw...)
+	vulkan.CmdFillBuffer(secondaryCmdBuffer, buffer, 0, bufferSize, fillValue)
 	fmt.Println("   ✓ Secondary command buffer recorded")
 
 	err = vulkan.EndCommandBuffer(secondaryCmdBuffer)
@@ -135,10 +165,48 @@ func main() {
 	fmt.Println("   ✓ Executing secondary command buffer from primary...")
 	vulkan.CmdExecuteCommands(primaryCmdBuffer, secondaryCmdBuffers)
 
+	// Make the write visible to the host
+	vulkan.CmdPipelineBarrierFull(primaryCmdBuffer, vulkan.PipelineStageTransferBit, vulkan.PipelineStageHostBit, 0, nil,
+		[]vulkan.BufferMemoryBarrier{{
+			SrcAccessMask:       vulkan.AccessTransferWriteBit,
+			DstAccessMask:       vulkan.AccessHostReadBit,
+			SrcQueueFamilyIndex: vulkan.QueueFamilyIgnored,
+			DstQueueFamilyIndex: vulkan.QueueFamilyIgnored,
+			Buffer:              buffer,
+			Size:                uint64(bufferSize),
+		}}, nil)
+
 	err = vulkan.EndCommandBuffer(primaryCmdBuffer)
 	if err != nil {
 		log.Fatal("Failed to end primary command buffer:", err)
 	}
+
+	// 9. Submit and wait
+	fence, err := vulkan.CreateFence(device, &vulkan.FenceCreateInfo{})
+	if err != nil {
+		log.Fatal("Failed to create fence:", err)
+	}
+	defer vulkan.DestroyFence(device, fence)
+
+	queue := vulkan.GetDeviceQueue(device, graphicsQueueFamily, 0)
+	if err := vulkan.QueueSubmit(queue, []vulkan.SubmitInfo{{CommandBuffers: primaryCmdBuffers}}, fence); err != nil {
+		log.Fatal("Failed to submit:", err)
+	}
+	if _, err := vulkan.WaitForFences(device, []vulkan.Fence{fence}, true, ^uint64(0)); err != nil {
+		log.Fatal("Failed to wait for fence:", err)
+	}
+
+	// 10. Verify the commands of the secondary command buffer were executed
+	data, err := vulkan.MapMemory(device, memory, 0, bufferSize, 0)
+	if err != nil {
+		log.Fatal("Failed to map memory:", err)
+	}
+	for i, value := range unsafe.Slice((*uint32)(data), int(bufferSize/4)) {
+		if value != fillValue {
+			log.Fatalf("Wrong value at index %d: %#x", i, value)
+		}
+	}
+	vulkan.UnmapMemory(device, memory)
 
 	fmt.Println("\n=== Secondary Command Buffer Example Complete ===")
 	fmt.Println("✓ Primary and Secondary Command Buffers allocated")

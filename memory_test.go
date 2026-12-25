@@ -651,7 +651,6 @@ func TestFindMemoryType(t *testing.T) {
 
 func TestCreateBufferValidation(t *testing.T) {
 	device := fakeDevice()
-	const maxBufferSize = 1024 * 1024 * 1024
 
 	tests := []struct {
 		name       string
@@ -675,12 +674,6 @@ func TestCreateBufferValidation(t *testing.T) {
 			name:       "zero size",
 			device:     device,
 			createInfo: &BufferCreateInfo{Size: 0, Usage: BufferUsageTransferSrcBit},
-			wantErr:    "Size",
-		},
-		{
-			name:       "exceeds max size",
-			device:     device,
-			createInfo: &BufferCreateInfo{Size: maxBufferSize + 1, Usage: BufferUsageTransferSrcBit},
 			wantErr:    "Size",
 		},
 		{

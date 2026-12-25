@@ -24,6 +24,12 @@ func CreateWin32SurfaceKHR(instance Instance, createInfo *Win32SurfaceCreateInfo
 	if createInfo == nil {
 		return nil, NewValidationError("createInfo", "cannot be nil")
 	}
+	if createInfo.Hinstance == nil {
+		return nil, NewValidationError("createInfo.Hinstance", "cannot be nil")
+	}
+	if createInfo.Hwnd == nil {
+		return nil, NewValidationError("createInfo.Hwnd", "cannot be nil")
+	}
 
 	var cCreateInfo C.VkWin32SurfaceCreateInfoKHR
 	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR
@@ -37,5 +43,6 @@ func CreateWin32SurfaceKHR(instance Instance, createInfo *Win32SurfaceCreateInfo
 	if result != Success {
 		return nil, NewVulkanError(result, "CreateWin32SurfaceKHR", "failed to create Win32 surface")
 	}
+	trackResource("Surface", unsafe.Pointer(surface))
 	return Surface(surface), nil
 }

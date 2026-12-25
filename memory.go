@@ -8,6 +8,7 @@ package vulkan
 import "C"
 
 import (
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -18,6 +19,15 @@ type BufferCreateInfo struct {
 	Size        DeviceSize
 	Usage       BufferUsageFlags
 	SharingMode SharingMode
+
+	// QueueFamilyIndices lists the queue families that access the buffer. It
+	// is required for SharingModeConcurrent and ignored otherwise.
+	QueueFamilyIndices []uint32
+
+	// VideoProfiles lists the profiles of the video sessions that use the
+	// buffer. It is required for the video usages and may hold at most one
+	// decode profile, with any number of encode profiles.
+	VideoProfiles []VideoProfileInfo
 }
 
 // BufferCreateFlags represents buffer creation flags
@@ -45,6 +55,18 @@ const (
 	BufferUsageVertexBufferBit        BufferUsageFlags = C.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
 	BufferUsageIndirectBufferBit      BufferUsageFlags = C.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
 	BufferUsageShaderDeviceAddressBit BufferUsageFlags = C.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+
+	// Usages for ray tracing (VK_KHR_acceleration_structure and
+	// VK_KHR_ray_tracing_pipeline)
+	BufferUsageAccelerationStructureBuildInputReadOnlyBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+	BufferUsageAccelerationStructureStorageBitKHR            BufferUsageFlags = C.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+	BufferUsageShaderBindingTableBitKHR                      BufferUsageFlags = C.VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+
+	// Usages for video coding; they require BufferCreateInfo.VideoProfiles
+	BufferUsageVideoDecodeSrcBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR
+	BufferUsageVideoDecodeDstBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_DECODE_DST_BIT_KHR
+	BufferUsageVideoEncodeDstBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR
+	BufferUsageVideoEncodeSrcBitKHR BufferUsageFlags = C.VK_BUFFER_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
 )
 
 // SharingMode represents resource sharing mode
@@ -64,7 +86,20 @@ var (
 type MemoryAllocateInfo struct {
 	AllocationSize  DeviceSize
 	MemoryTypeIndex uint32
+
+	// Flags are chained as VkMemoryAllocateFlagsInfo (Vulkan 1.1+) when
+	// non-zero. Memory bound to a buffer with BufferUsageShaderDeviceAddressBit
+	// must be allocated with MemoryAllocateDeviceAddressBit.
+	Flags MemoryAllocateFlags
 }
+
+// MemoryAllocateFlags represents memory allocation flags
+type MemoryAllocateFlags uint32
+
+const (
+	MemoryAllocateDeviceAddressBit              MemoryAllocateFlags = C.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+	MemoryAllocateDeviceAddressCaptureReplayBit MemoryAllocateFlags = C.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT
+)
 
 // MemoryRequirements contains memory requirements
 type MemoryRequirements struct {
@@ -86,6 +121,15 @@ type ImageCreateInfo struct {
 	Usage         ImageUsageFlags
 	SharingMode   SharingMode
 	InitialLayout ImageLayout
+
+	// QueueFamilyIndices lists the queue families that access the image. It
+	// is required for SharingModeConcurrent and ignored otherwise.
+	QueueFamilyIndices []uint32
+
+	// VideoProfiles lists the profiles of the video sessions that use the
+	// image. It is required for the video usages and may hold at most one
+	// decode profile, with any number of encode profiles.
+	VideoProfiles []VideoProfileInfo
 }
 
 // ImageType represents image types
@@ -173,6 +217,10 @@ const (
 	FormatB8G8R8A8Uint        Format = C.VK_FORMAT_B8G8R8A8_UINT
 	FormatB8G8R8A8Sint        Format = C.VK_FORMAT_B8G8R8A8_SINT
 	FormatB8G8R8A8Srgb        Format = C.VK_FORMAT_B8G8R8A8_SRGB
+	FormatR32Sfloat           Format = C.VK_FORMAT_R32_SFLOAT
+	FormatR32G32Sfloat        Format = C.VK_FORMAT_R32G32_SFLOAT
+	FormatR32G32B32Sfloat     Format = C.VK_FORMAT_R32G32B32_SFLOAT
+	FormatR32G32B32A32Sfloat  Format = C.VK_FORMAT_R32G32B32A32_SFLOAT
 	FormatD16Unorm            Format = C.VK_FORMAT_D16_UNORM
 	FormatX8D24UnormPack32    Format = C.VK_FORMAT_X8_D24_UNORM_PACK32
 	FormatD32Sfloat           Format = C.VK_FORMAT_D32_SFLOAT
@@ -218,6 +266,14 @@ const (
 	ImageUsageDepthStencilAttachmentBit ImageUsageFlags = C.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
 	ImageUsageTransientAttachmentBit    ImageUsageFlags = C.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
 	ImageUsageInputAttachmentBit        ImageUsageFlags = C.VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+
+	// Usages for video coding; they require ImageCreateInfo.VideoProfiles
+	ImageUsageVideoDecodeDstBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
+	ImageUsageVideoDecodeSrcBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR
+	ImageUsageVideoDecodeDpbBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+	ImageUsageVideoEncodeDstBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_DST_BIT_KHR
+	ImageUsageVideoEncodeSrcBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR
+	ImageUsageVideoEncodeDpbBitKHR ImageUsageFlags = C.VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR
 )
 
 // ImageLayout represents image layouts
@@ -234,7 +290,84 @@ const (
 	ImageLayoutTransferDstOptimal            ImageLayout = C.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 	ImageLayoutPreinitialized                ImageLayout = C.VK_IMAGE_LAYOUT_PREINITIALIZED
 	ImageLayoutPresentSrcKHR                 ImageLayout = C.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
+	// Layouts for video coding
+	ImageLayoutVideoDecodeDstKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR
+	ImageLayoutVideoDecodeSrcKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_SRC_KHR
+	ImageLayoutVideoDecodeDpbKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR
+	ImageLayoutVideoEncodeDstKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_DST_KHR
+	ImageLayoutVideoEncodeSrcKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR
+	ImageLayoutVideoEncodeDpbKHR ImageLayout = C.VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR
 )
+
+// buildCQueueFamilyIndices validates and copies the queue families of a
+// resource. The copy is pinned because its address ends up in a create info
+// that is Go memory passed to C (cgo pointer rules).
+func buildCQueueFamilyIndices(sharingMode SharingMode, indices []uint32, pinner *runtime.Pinner) (C.uint32_t, *C.uint32_t, error) {
+	if sharingMode != SharingModeConcurrent {
+		return 0, nil, nil
+	}
+	if len(indices) < 2 {
+		return 0, nil, NewValidationError("QueueFamilyIndices", "must list at least two queue families for SharingModeConcurrent")
+	}
+	cIndices := make([]C.uint32_t, len(indices))
+	for i, index := range indices {
+		cIndices[i] = C.uint32_t(index)
+	}
+	pinner.Pin(&cIndices[0])
+	return C.uint32_t(len(cIndices)), &cIndices[0], nil
+}
+
+func buildCBufferCreateInfo(createInfo *BufferCreateInfo, pinner *runtime.Pinner) (C.VkBufferCreateInfo, error) {
+	var cCreateInfo C.VkBufferCreateInfo
+	count, pIndices, err := buildCQueueFamilyIndices(createInfo.SharingMode, createInfo.QueueFamilyIndices, pinner)
+	if err != nil {
+		return cCreateInfo, err
+	}
+	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+	cCreateInfo.flags = C.VkBufferCreateFlags(createInfo.Flags)
+	cCreateInfo.size = C.VkDeviceSize(createInfo.Size)
+	cCreateInfo.usage = C.VkBufferUsageFlags(createInfo.Usage)
+	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
+	cCreateInfo.queueFamilyIndexCount = count
+	cCreateInfo.pQueueFamilyIndices = pIndices
+	if len(createInfo.VideoProfiles) > 0 {
+		if cCreateInfo.pNext, err = buildCVideoProfileList(createInfo.VideoProfiles, pinner); err != nil {
+			return cCreateInfo, err
+		}
+	}
+	return cCreateInfo, nil
+}
+
+func buildCImageCreateInfo(createInfo *ImageCreateInfo, pinner *runtime.Pinner) (C.VkImageCreateInfo, error) {
+	var cCreateInfo C.VkImageCreateInfo
+	count, pIndices, err := buildCQueueFamilyIndices(createInfo.SharingMode, createInfo.QueueFamilyIndices, pinner)
+	if err != nil {
+		return cCreateInfo, err
+	}
+	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+	cCreateInfo.flags = C.VkImageCreateFlags(createInfo.Flags)
+	cCreateInfo.imageType = C.VkImageType(createInfo.ImageType)
+	cCreateInfo.format = C.VkFormat(createInfo.Format)
+	cCreateInfo.extent.width = C.uint32_t(createInfo.Extent.Width)
+	cCreateInfo.extent.height = C.uint32_t(createInfo.Extent.Height)
+	cCreateInfo.extent.depth = C.uint32_t(createInfo.Extent.Depth)
+	cCreateInfo.mipLevels = C.uint32_t(createInfo.MipLevels)
+	cCreateInfo.arrayLayers = C.uint32_t(createInfo.ArrayLayers)
+	cCreateInfo.samples = C.VkSampleCountFlagBits(createInfo.Samples)
+	cCreateInfo.tiling = C.VkImageTiling(createInfo.Tiling)
+	cCreateInfo.usage = C.VkImageUsageFlags(createInfo.Usage)
+	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
+	cCreateInfo.queueFamilyIndexCount = count
+	cCreateInfo.pQueueFamilyIndices = pIndices
+	if len(createInfo.VideoProfiles) > 0 {
+		if cCreateInfo.pNext, err = buildCVideoProfileList(createInfo.VideoProfiles, pinner); err != nil {
+			return cCreateInfo, err
+		}
+	}
+	cCreateInfo.initialLayout = C.VkImageLayout(createInfo.InitialLayout)
+	return cCreateInfo, nil
+}
 
 // CreateBuffer creates a buffer
 func CreateBuffer(device Device, createInfo *BufferCreateInfo) (Buffer, error) {
@@ -251,26 +384,17 @@ func CreateBuffer(device Device, createInfo *BufferCreateInfo) (Buffer, error) {
 		return nil, NewValidationError("Size", "buffer size cannot be zero")
 	}
 
-	// Check for reasonable size limits (1GB limit for safety)
-	const maxBufferSize = DeviceSize(1024 * 1024 * 1024)
-	if createInfo.Size > maxBufferSize {
-		return nil, NewValidationError("Size", "buffer size exceeds reasonable limit of 1GB")
-	}
-
 	// Validate usage flags (must have at least one usage bit set)
 	if createInfo.Usage == 0 {
 		return nil, NewValidationError("Usage", "buffer usage flags cannot be zero")
 	}
 
-	var cCreateInfo C.VkBufferCreateInfo
-	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
-	cCreateInfo.pNext = nil
-	cCreateInfo.flags = C.VkBufferCreateFlags(createInfo.Flags)
-	cCreateInfo.size = C.VkDeviceSize(createInfo.Size)
-	cCreateInfo.usage = C.VkBufferUsageFlags(createInfo.Usage)
-	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
-	cCreateInfo.queueFamilyIndexCount = 0
-	cCreateInfo.pQueueFamilyIndices = nil
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cCreateInfo, err := buildCBufferCreateInfo(createInfo, &pinner)
+	if err != nil {
+		return nil, err
+	}
 
 	var buffer C.VkBuffer
 	result := Result(C.vkCreateBuffer(C.VkDevice(device), &cCreateInfo, nil, &buffer))
@@ -287,8 +411,8 @@ func DestroyBuffer(device Device, buffer Buffer) {
 	if device == nil || buffer == nil {
 		return
 	}
-	C.vkDestroyBuffer(C.VkDevice(device), C.VkBuffer(buffer), nil)
 	untrackResource("Buffer", unsafe.Pointer(buffer))
+	C.vkDestroyBuffer(C.VkDevice(device), C.VkBuffer(buffer), nil)
 }
 
 // getBufferMemoryRequirementsFunc is a variable allowing us to mock C.vkGetBufferMemoryRequirements in tests
@@ -311,6 +435,21 @@ func GetBufferMemoryRequirements(device Device, buffer Buffer) MemoryRequirement
 	return getBufferMemoryRequirementsFunc(device, buffer)
 }
 
+// GetBufferDeviceAddress returns the device address of a buffer (Vulkan 1.2+).
+//
+// The buffer must have been created with BufferUsageShaderDeviceAddressBit, be
+// bound to memory allocated with MemoryAllocateDeviceAddressBit, and the
+// device must have the BufferDeviceAddress feature enabled.
+func GetBufferDeviceAddress(device Device, buffer Buffer) DeviceAddress {
+	if device == nil || buffer == nil {
+		return 0
+	}
+	var cInfo C.VkBufferDeviceAddressInfo
+	cInfo.sType = C.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO
+	cInfo.buffer = C.VkBuffer(buffer)
+	return DeviceAddress(C.vkGetBufferDeviceAddress(C.VkDevice(device), &cInfo))
+}
+
 // AllocateMemory allocates device memory
 func AllocateMemory(device Device, allocateInfo *MemoryAllocateInfo) (DeviceMemory, error) {
 	if device == nil {
@@ -325,6 +464,18 @@ func AllocateMemory(device Device, allocateInfo *MemoryAllocateInfo) (DeviceMemo
 	cAllocateInfo.pNext = nil
 	cAllocateInfo.allocationSize = C.VkDeviceSize(allocateInfo.AllocationSize)
 	cAllocateInfo.memoryTypeIndex = C.uint32_t(allocateInfo.MemoryTypeIndex)
+
+	// cFlagsInfo must be pinned because its address is stored inside
+	// cAllocateInfo, which is Go memory passed to C (cgo pointer rules).
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	if allocateInfo.Flags != 0 {
+		cFlagsInfo := new(C.VkMemoryAllocateFlagsInfo)
+		cFlagsInfo.sType = C.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+		cFlagsInfo.flags = C.VkMemoryAllocateFlags(allocateInfo.Flags)
+		pinner.Pin(cFlagsInfo)
+		cAllocateInfo.pNext = unsafe.Pointer(cFlagsInfo)
+	}
 
 	var memory C.VkDeviceMemory
 	result := Result(C.vkAllocateMemory(C.VkDevice(device), &cAllocateInfo, nil, &memory))
@@ -350,8 +501,8 @@ func FreeMemory(device Device, memory DeviceMemory) {
 	delete(allocationTracker, memory)
 	allocationTrackerMu.Unlock()
 
-	C.vkFreeMemory(C.VkDevice(device), C.VkDeviceMemory(memory), nil)
 	untrackResource("DeviceMemory", unsafe.Pointer(memory))
+	C.vkFreeMemory(C.VkDevice(device), C.VkDeviceMemory(memory), nil)
 }
 
 // BindBufferMemory binds buffer memory
@@ -417,6 +568,9 @@ func MapMemory(device Device, memory DeviceMemory, offset, size DeviceSize, flag
 
 // UnmapMemory unmaps device memory
 func UnmapMemory(device Device, memory DeviceMemory) {
+	if device == nil || memory == nil {
+		return
+	}
 	C.vkUnmapMemory(C.VkDevice(device), C.VkDeviceMemory(memory))
 }
 
@@ -429,24 +583,12 @@ func CreateImage(device Device, createInfo *ImageCreateInfo) (Image, error) {
 		return nil, NewValidationError("createInfo", "cannot be nil")
 	}
 
-	var cCreateInfo C.VkImageCreateInfo
-	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
-	cCreateInfo.pNext = nil
-	cCreateInfo.flags = C.VkImageCreateFlags(createInfo.Flags)
-	cCreateInfo.imageType = C.VkImageType(createInfo.ImageType)
-	cCreateInfo.format = C.VkFormat(createInfo.Format)
-	cCreateInfo.extent.width = C.uint32_t(createInfo.Extent.Width)
-	cCreateInfo.extent.height = C.uint32_t(createInfo.Extent.Height)
-	cCreateInfo.extent.depth = C.uint32_t(createInfo.Extent.Depth)
-	cCreateInfo.mipLevels = C.uint32_t(createInfo.MipLevels)
-	cCreateInfo.arrayLayers = C.uint32_t(createInfo.ArrayLayers)
-	cCreateInfo.samples = C.VkSampleCountFlagBits(createInfo.Samples)
-	cCreateInfo.tiling = C.VkImageTiling(createInfo.Tiling)
-	cCreateInfo.usage = C.VkImageUsageFlags(createInfo.Usage)
-	cCreateInfo.sharingMode = C.VkSharingMode(createInfo.SharingMode)
-	cCreateInfo.queueFamilyIndexCount = 0
-	cCreateInfo.pQueueFamilyIndices = nil
-	cCreateInfo.initialLayout = C.VkImageLayout(createInfo.InitialLayout)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cCreateInfo, err := buildCImageCreateInfo(createInfo, &pinner)
+	if err != nil {
+		return nil, err
+	}
 
 	var image C.VkImage
 	result := Result(C.vkCreateImage(C.VkDevice(device), &cCreateInfo, nil, &image))
@@ -463,12 +605,15 @@ func DestroyImage(device Device, image Image) {
 	if device == nil || image == nil {
 		return
 	}
-	C.vkDestroyImage(C.VkDevice(device), C.VkImage(image), nil)
 	untrackResource("Image", unsafe.Pointer(image))
+	C.vkDestroyImage(C.VkDevice(device), C.VkImage(image), nil)
 }
 
 // GetImageMemoryRequirements gets image memory requirements
 func GetImageMemoryRequirements(device Device, image Image) MemoryRequirements {
+	if device == nil || image == nil {
+		return MemoryRequirements{}
+	}
 	var cReqs C.VkMemoryRequirements
 	C.vkGetImageMemoryRequirements(C.VkDevice(device), C.VkImage(image), &cReqs)
 
@@ -740,6 +885,10 @@ func DestroyStagingBuffer(device Device, stagingBuffer *StagingBuffer) {
 	if stagingBuffer.Buffer != nil {
 		DestroyBuffer(device, stagingBuffer.Buffer)
 	}
+
+	// Clear the handles so that neither a second call nor a later copy can use
+	// the destroyed objects.
+	*stagingBuffer = StagingBuffer{}
 }
 
 // CopyDataToStagingBuffer copies data to a staging buffer
@@ -765,7 +914,6 @@ func CopyDataToStagingBuffer(stagingBuffer *StagingBuffer, data []byte) error {
 // DefaultMemoryAlignment is the default alignment for memory pool allocations
 const DefaultMemoryAlignment DeviceSize = 256
 
-// MemoryPool defines the MemoryPool type
 // MemoryPool represents a simple memory pool for efficient allocations.
 // It is safe for concurrent use by multiple goroutines.
 type MemoryPool struct {
@@ -775,7 +923,8 @@ type MemoryPool struct {
 	MemoryTypeIndex uint32
 	Offset          DeviceSize // Current allocation offset
 	Alignment       DeviceSize // Minimum allocation alignment
-	mu              sync.Mutex // Protects Offset during concurrent Allocate/Reset
+	mu              sync.Mutex // Protects Offset, Memory and destroyed
+	destroyed       bool
 }
 
 // isPowerOfTwo checks if a value is a power of two
@@ -840,11 +989,14 @@ func (pool *MemoryPool) Allocate(size DeviceSize, alignment DeviceSize) (DeviceS
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 
-	// Align the current offset
-	alignedOffset := (pool.Offset + alignment - 1) & ^(alignment - 1)
+	if pool.destroyed {
+		return 0, NewValidationError("pool", "has been destroyed")
+	}
 
-	// Check if there's enough space
-	if alignedOffset+size > pool.Size {
+	// Align the current offset and check that the allocation fits. The checks
+	// are written so that they cannot overflow.
+	alignedOffset := (pool.Offset + alignment - 1) & ^(alignment - 1)
+	if alignedOffset < pool.Offset || alignedOffset > pool.Size || size > pool.Size-alignedOffset {
 		return 0, NewValidationError("size", "not enough space in memory pool")
 	}
 
@@ -866,8 +1018,14 @@ func (pool *MemoryPool) Reset() {
 
 // Destroy destroys the memory pool and frees its memory
 func (pool *MemoryPool) Destroy() {
-	if pool != nil && pool.Device != nil && pool.Memory != nil {
+	if pool == nil {
+		return
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if pool.Device != nil && pool.Memory != nil {
 		FreeMemory(pool.Device, pool.Memory)
 		pool.Memory = nil
+		pool.destroyed = true
 	}
 }

@@ -42,8 +42,19 @@ type ApplicationInfo struct {
 	APIVersion         Version
 }
 
+// InstanceCreateFlags represents instance creation flags
+type InstanceCreateFlags uint32
+
+const (
+	// InstanceCreateEnumeratePortabilityBitKHR makes the loader report
+	// portability drivers such as MoltenVK. It requires the
+	// VK_KHR_portability_enumeration instance extension.
+	InstanceCreateEnumeratePortabilityBitKHR InstanceCreateFlags = C.VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+)
+
 // InstanceCreateInfo contains instance creation information
 type InstanceCreateInfo struct {
+	Flags                 InstanceCreateFlags
 	ApplicationInfo       *ApplicationInfo
 	EnabledLayerNames     []string
 	EnabledExtensionNames []string
@@ -322,7 +333,7 @@ func CreateInstance(createInfo *InstanceCreateInfo) (Instance, error) {
 	var cCreateInfo C.VkInstanceCreateInfo
 	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
 	cCreateInfo.pNext = nil
-	cCreateInfo.flags = 0
+	cCreateInfo.flags = C.VkInstanceCreateFlags(createInfo.Flags)
 
 	// Application info - allocate on heap to avoid Go pointer issues
 	var cAppInfo *C.VkApplicationInfo
@@ -415,8 +426,14 @@ func DestroyInstance(instance Instance) {
 	if instance == nil {
 		return
 	}
-	C.vkDestroyInstance(C.VkInstance(instance), nil)
 	untrackResource("Instance", unsafe.Pointer(instance))
+
+	// Drop cached instance-level extension function pointers.
+	unloadDebugUtilsFunctions(instance)
+	unloadVideoInstanceFunctions(instance)
+	unloadVideoFormatFunctions(instance)
+
+	C.vkDestroyInstance(C.VkInstance(instance), nil)
 }
 
 // EnumerateInstanceExtensionProperties enumerates available instance extensions
@@ -427,23 +444,15 @@ func EnumerateInstanceExtensionProperties(layerName string) ([]ExtensionProperti
 		defer C.free(unsafe.Pointer(cLayerName))
 	}
 
-	var propertyCount C.uint32_t
-	result := Result(C.vkEnumerateInstanceExtensionProperties(cLayerName, &propertyCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateInstanceExtensionProperties", "failed to get extension count")
+	cProperties, err := enumerateVk("EnumerateInstanceExtensionProperties", "extensions", nil,
+		func(count *C.uint32_t, items *C.VkExtensionProperties) Result {
+			return Result(C.vkEnumerateInstanceExtensionProperties(cLayerName, count, items))
+		})
+	if err != nil || len(cProperties) == 0 {
+		return nil, err
 	}
 
-	if propertyCount == 0 {
-		return nil, nil
-	}
-
-	cProperties := make([]C.VkExtensionProperties, propertyCount)
-	result = Result(C.vkEnumerateInstanceExtensionProperties(cLayerName, &propertyCount, &cProperties[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateInstanceExtensionProperties", "failed to enumerate extensions")
-	}
-
-	properties := make([]ExtensionProperties, propertyCount)
+	properties := make([]ExtensionProperties, len(cProperties))
 	for i := range properties {
 		properties[i].ExtensionName = C.GoString(&cProperties[i].extensionName[0])
 		properties[i].SpecVersion = uint32(cProperties[i].specVersion)
@@ -454,23 +463,15 @@ func EnumerateInstanceExtensionProperties(layerName string) ([]ExtensionProperti
 
 // EnumerateInstanceLayerProperties enumerates available instance layers
 func EnumerateInstanceLayerProperties() ([]LayerProperties, error) {
-	var propertyCount C.uint32_t
-	result := Result(C.vkEnumerateInstanceLayerProperties(&propertyCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateInstanceLayerProperties", "failed to get layer count")
+	cProperties, err := enumerateVk("EnumerateInstanceLayerProperties", "layers", nil,
+		func(count *C.uint32_t, items *C.VkLayerProperties) Result {
+			return Result(C.vkEnumerateInstanceLayerProperties(count, items))
+		})
+	if err != nil || len(cProperties) == 0 {
+		return nil, err
 	}
 
-	if propertyCount == 0 {
-		return nil, nil
-	}
-
-	cProperties := make([]C.VkLayerProperties, propertyCount)
-	result = Result(C.vkEnumerateInstanceLayerProperties(&propertyCount, &cProperties[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateInstanceLayerProperties", "failed to enumerate layers")
-	}
-
-	properties := make([]LayerProperties, propertyCount)
+	properties := make([]LayerProperties, len(cProperties))
 	for i := range properties {
 		properties[i].LayerName = C.GoString(&cProperties[i].layerName[0])
 		properties[i].SpecVersion = Version(cProperties[i].specVersion)
@@ -487,23 +488,15 @@ func EnumeratePhysicalDevices(instance Instance) ([]PhysicalDevice, error) {
 		return nil, NewValidationError("instance", "cannot be nil")
 	}
 
-	var deviceCount C.uint32_t
-	result := Result(C.vkEnumeratePhysicalDevices(C.VkInstance(instance), &deviceCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumeratePhysicalDevices", "failed to get device count")
+	cDevices, err := enumerateVk("EnumeratePhysicalDevices", "physical devices", nil,
+		func(count *C.uint32_t, items *C.VkPhysicalDevice) Result {
+			return Result(C.vkEnumeratePhysicalDevices(C.VkInstance(instance), count, items))
+		})
+	if err != nil || len(cDevices) == 0 {
+		return nil, err
 	}
 
-	if deviceCount == 0 {
-		return nil, nil
-	}
-
-	cDevices := make([]C.VkPhysicalDevice, deviceCount)
-	result = Result(C.vkEnumeratePhysicalDevices(C.VkInstance(instance), &deviceCount, &cDevices[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumeratePhysicalDevices", "failed to enumerate devices")
-	}
-
-	devices := make([]PhysicalDevice, deviceCount)
+	devices := make([]PhysicalDevice, len(cDevices))
 	for i := range devices {
 		devices[i] = PhysicalDevice(cDevices[i])
 	}
@@ -513,6 +506,10 @@ func EnumeratePhysicalDevices(instance Instance) ([]PhysicalDevice, error) {
 
 // GetPhysicalDeviceProperties gets physical device properties
 func GetPhysicalDeviceProperties(physicalDevice PhysicalDevice) PhysicalDeviceProperties {
+	if physicalDevice == nil {
+		return PhysicalDeviceProperties{}
+	}
+
 	var cProperties C.VkPhysicalDeviceProperties
 	C.vkGetPhysicalDeviceProperties(C.VkPhysicalDevice(physicalDevice), &cProperties)
 
@@ -660,6 +657,10 @@ func GetPhysicalDeviceProperties(physicalDevice PhysicalDevice) PhysicalDevicePr
 
 // GetPhysicalDeviceQueueFamilyProperties gets queue family properties
 func GetPhysicalDeviceQueueFamilyProperties(physicalDevice PhysicalDevice) []QueueFamilyProperties {
+	if physicalDevice == nil {
+		return nil
+	}
+
 	var queueFamilyCount C.uint32_t
 	C.vkGetPhysicalDeviceQueueFamilyProperties(C.VkPhysicalDevice(physicalDevice), &queueFamilyCount, nil)
 
@@ -758,6 +759,7 @@ func DestroySurface(instance Instance, surface Surface) {
 	if instance == nil || surface == nil {
 		return
 	}
+	untrackResource("Surface", unsafe.Pointer(surface))
 	C.vkDestroySurfaceKHR(C.VkInstance(instance), C.VkSurfaceKHR(surface), nil)
 }
 
@@ -835,33 +837,16 @@ func GetPhysicalDeviceSurfaceFormats(physicalDevice PhysicalDevice, surface Surf
 		return nil, NewValidationError("surface", "cannot be nil")
 	}
 
-	var formatCount C.uint32_t
-	result := Result(C.vkGetPhysicalDeviceSurfaceFormatsKHR(
-		C.VkPhysicalDevice(physicalDevice),
-		C.VkSurfaceKHR(surface),
-		&formatCount,
-		nil,
-	))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetPhysicalDeviceSurfaceFormats", "Vulkan surface formats query failed")
+	cFormats, err := enumerateVk("GetPhysicalDeviceSurfaceFormats", "surface formats", nil,
+		func(count *C.uint32_t, items *C.VkSurfaceFormatKHR) Result {
+			return Result(C.vkGetPhysicalDeviceSurfaceFormatsKHR(
+				C.VkPhysicalDevice(physicalDevice), C.VkSurfaceKHR(surface), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
 
-	if formatCount == 0 {
-		return []SurfaceFormat{}, nil
-	}
-
-	cFormats := make([]C.VkSurfaceFormatKHR, formatCount)
-	result = Result(C.vkGetPhysicalDeviceSurfaceFormatsKHR(
-		C.VkPhysicalDevice(physicalDevice),
-		C.VkSurfaceKHR(surface),
-		&formatCount,
-		&cFormats[0],
-	))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetPhysicalDeviceSurfaceFormats", "Vulkan surface formats query failed")
-	}
-
-	formats := make([]SurfaceFormat, formatCount)
+	formats := make([]SurfaceFormat, len(cFormats))
 	for i := range formats {
 		formats[i] = SurfaceFormat{
 			Format:     Format(cFormats[i].format),
@@ -880,22 +865,17 @@ func GetPhysicalDeviceSurfacePresentModes(physicalDevice PhysicalDevice, surface
 	if surface == nil {
 		return nil, NewValidationError("surface", "cannot be nil")
 	}
-	var modeCount C.uint32_t
-	if result := Result(C.vkGetPhysicalDeviceSurfacePresentModesKHR(
-		C.VkPhysicalDevice(physicalDevice), C.VkSurfaceKHR(surface), &modeCount, nil,
-	)); result != Success {
-		return nil, NewVulkanError(result, "GetPhysicalDeviceSurfacePresentModes", "Vulkan present modes query failed")
+
+	cModes, err := enumerateVk("GetPhysicalDeviceSurfacePresentModes", "present modes", nil,
+		func(count *C.uint32_t, items *C.VkPresentModeKHR) Result {
+			return Result(C.vkGetPhysicalDeviceSurfacePresentModesKHR(
+				C.VkPhysicalDevice(physicalDevice), C.VkSurfaceKHR(surface), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
-	if modeCount == 0 {
-		return []PresentMode{}, nil
-	}
-	cModes := make([]C.VkPresentModeKHR, modeCount)
-	if result := Result(C.vkGetPhysicalDeviceSurfacePresentModesKHR(
-		C.VkPhysicalDevice(physicalDevice), C.VkSurfaceKHR(surface), &modeCount, &cModes[0],
-	)); result != Success {
-		return nil, NewVulkanError(result, "GetPhysicalDeviceSurfacePresentModes", "Vulkan present modes query failed")
-	}
-	modes := make([]PresentMode, modeCount)
+
+	modes := make([]PresentMode, len(cModes))
 	for i := range modes {
 		modes[i] = PresentMode(cModes[i])
 	}
@@ -1016,28 +996,18 @@ func EnumeratePhysicalDeviceGroups(instance Instance) ([]PhysicalDeviceGroupProp
 		return nil, NewValidationError("instance", "cannot be nil")
 	}
 
-	var groupCount C.uint32_t
-	result := Result(C.vkEnumeratePhysicalDeviceGroups(C.VkInstance(instance), &groupCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumeratePhysicalDeviceGroups", "Vulkan device group enumeration failed")
+	cGroups, err := enumerateVk("EnumeratePhysicalDeviceGroups", "physical device groups",
+		func(group *C.VkPhysicalDeviceGroupProperties) {
+			group.sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES
+		},
+		func(count *C.uint32_t, items *C.VkPhysicalDeviceGroupProperties) Result {
+			return Result(C.vkEnumeratePhysicalDeviceGroups(C.VkInstance(instance), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
 
-	if groupCount == 0 {
-		return []PhysicalDeviceGroupProperties{}, nil
-	}
-
-	cGroups := make([]C.VkPhysicalDeviceGroupProperties, groupCount)
-	for i := range cGroups {
-		cGroups[i].sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES
-		cGroups[i].pNext = nil
-	}
-
-	result = Result(C.vkEnumeratePhysicalDeviceGroups(C.VkInstance(instance), &groupCount, &cGroups[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumeratePhysicalDeviceGroups", "Vulkan device group enumeration failed")
-	}
-
-	groups := make([]PhysicalDeviceGroupProperties, groupCount)
+	groups := make([]PhysicalDeviceGroupProperties, len(cGroups))
 	for i := range groups {
 		deviceCount := uint32(cGroups[i].physicalDeviceCount)
 		devices := make([]PhysicalDevice, deviceCount)

@@ -2,6 +2,7 @@ package vulkan
 
 /*
 #include <vulkan/vulkan.h>
+#include "video_av1_compat.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,16 +26,21 @@ static VkExtensionProperties stdHeaderH264Encode(void) {
 static VkExtensionProperties stdHeaderH265Encode(void) {
     return make_std_header(VK_STD_VULKAN_VIDEO_CODEC_H265_ENCODE_EXTENSION_NAME, VK_STD_VULKAN_VIDEO_CODEC_H265_ENCODE_SPEC_VERSION);
 }
+static VkExtensionProperties stdHeaderAV1Decode(void) {
+    return make_std_header(VK_STD_VULKAN_VIDEO_CODEC_AV1_DECODE_EXTENSION_NAME, VK_STD_VULKAN_VIDEO_CODEC_AV1_DECODE_SPEC_VERSION);
+}
+static VkExtensionProperties stdHeaderAV1Encode(void) {
+    return make_std_header(VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_EXTENSION_NAME, VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_SPEC_VERSION);
+}
 
 // Function pointers for video KHR extension functions
 // These need to be loaded dynamically at runtime.
 //
-// IMPORTANT: These are global static pointers and NOT thread-safe during loading.
-// LoadVideoInstanceFunctions/LoadVideoDeviceFunctions must be called from a single
-// thread during initialization before any concurrent video API usage.
+// IMPORTANT: These are global static pointers. The Go loaders serialize writes with a
+// mutex, but the wrappers read them without locking, so loading must have succeeded
+// before any concurrent video API usage.
 //
 // NOTE: Only one Vulkan instance/device with video support is supported at a time.
-// Calling the load functions multiple times will overwrite previous function pointers.
 // Per-device function pointers are not currently supported.
 static PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR pfn_vkGetPhysicalDeviceVideoCapabilitiesKHR = NULL;
 static PFN_vkCreateVideoSessionKHR pfn_vkCreateVideoSessionKHR = NULL;
@@ -86,8 +92,8 @@ static int loadVideoDeviceFunctions(VkDevice device) {
     pfn_vkCmdEncodeVideoKHR = (PFN_vkCmdEncodeVideoKHR)
         vkGetDeviceProcAddr(device, "vkCmdEncodeVideoKHR");
 
-    // Validate ALL loaded function pointers - returns false if any function failed to load.
-    // All functions are considered critical for proper video support.
+    // The base functions are mandatory. Decode and encode come from separate
+    // extensions, so a device may legitimately support only one of them.
     return pfn_vkCreateVideoSessionKHR != NULL &&
            pfn_vkDestroyVideoSessionKHR != NULL &&
            pfn_vkGetVideoSessionMemoryRequirementsKHR != NULL &&
@@ -97,8 +103,25 @@ static int loadVideoDeviceFunctions(VkDevice device) {
            pfn_vkCmdBeginVideoCodingKHR != NULL &&
            pfn_vkCmdEndVideoCodingKHR != NULL &&
            pfn_vkCmdControlVideoCodingKHR != NULL &&
-           pfn_vkCmdDecodeVideoKHR != NULL &&
-           pfn_vkCmdEncodeVideoKHR != NULL;
+           (pfn_vkCmdDecodeVideoKHR != NULL || pfn_vkCmdEncodeVideoKHR != NULL);
+}
+
+static void unloadVideoInstancePointers(void) {
+    pfn_vkGetPhysicalDeviceVideoCapabilitiesKHR = NULL;
+}
+
+static void unloadVideoDevicePointers(void) {
+    pfn_vkCreateVideoSessionKHR = NULL;
+    pfn_vkDestroyVideoSessionKHR = NULL;
+    pfn_vkGetVideoSessionMemoryRequirementsKHR = NULL;
+    pfn_vkBindVideoSessionMemoryKHR = NULL;
+    pfn_vkCreateVideoSessionParametersKHR = NULL;
+    pfn_vkDestroyVideoSessionParametersKHR = NULL;
+    pfn_vkCmdBeginVideoCodingKHR = NULL;
+    pfn_vkCmdEndVideoCodingKHR = NULL;
+    pfn_vkCmdControlVideoCodingKHR = NULL;
+    pfn_vkCmdDecodeVideoKHR = NULL;
+    pfn_vkCmdEncodeVideoKHR = NULL;
 }
 
 // Wrapper functions that use the dynamically loaded function pointers
@@ -234,14 +257,13 @@ import (
 	"unsafe"
 )
 
-// videoInstanceOnce and videoDeviceOnce ensure that video function pointers
-// are loaded exactly once, preventing data races if multiple goroutines
-// attempt to load them concurrently.
+// The video function pointers are process-wide C globals. The mutex guards
+// loading and unloading them; videoInstance and videoDevice name the handle
+// they were loaded from, or are nil when nothing is loaded.
 var (
-	videoInstanceOnce   sync.Once
-	videoInstanceLoaded bool
-	videoDeviceOnce     sync.Once
-	videoDeviceLoaded   bool
+	videoFuncsMu  sync.Mutex
+	videoInstance Instance
+	videoDevice   Device
 )
 
 // Video codec extension name constants
@@ -333,13 +355,27 @@ type VideoEncodeH265ProfileInfo struct {
 	StdProfileIdc H265Profile
 }
 
+// VideoDecodeAV1ProfileInfo is the codec-specific profile for AV1 decode
+// (VkVideoDecodeAV1ProfileInfoKHR). FilmGrainSupport must be set to decode
+// pictures with film grain applied by the decoder.
+type VideoDecodeAV1ProfileInfo struct {
+	StdProfile       AV1Profile
+	FilmGrainSupport bool
+}
+
+// VideoEncodeAV1ProfileInfo is the codec-specific profile for AV1 encode
+// (VkVideoEncodeAV1ProfileInfoKHR).
+type VideoEncodeAV1ProfileInfo struct {
+	StdProfile AV1Profile
+}
+
 // VideoProfileInfo describes a video profile.
 //
 // The Vulkan spec requires every VkVideoProfileInfoKHR to chain a
 // codec-specific profile struct matching VideoCodecOperation. Set the
 // matching codec field (e.g. DecodeH264 for VideoCodecOperationDecodeH264Bit)
 // to control it; when left nil a documented default is chained instead
-// (H.264: High profile, progressive layout; H.265: Main profile).
+// (H.264: High profile, progressive layout; H.265 and AV1: Main profile).
 type VideoProfileInfo struct {
 	VideoCodecOperation VideoCodecOperationFlags
 	ChromaSubsampling   VideoChromaSubsampling
@@ -350,14 +386,16 @@ type VideoProfileInfo struct {
 	// VideoCodecOperation is used.
 	DecodeH264 *VideoDecodeH264ProfileInfo
 	DecodeH265 *VideoDecodeH265ProfileInfo
+	DecodeAV1  *VideoDecodeAV1ProfileInfo
 	EncodeH264 *VideoEncodeH264ProfileInfo
 	EncodeH265 *VideoEncodeH265ProfileInfo
+	EncodeAV1  *VideoEncodeAV1ProfileInfo
 }
 
 // buildCVideoProfile fills cProfile from profile and chains the mandatory
 // codec-specific profile struct (allocated on the Go heap and pinned into
 // pinner, which must outlive the C call). Returns an error for codec
-// operations this build cannot express.
+// operations it does not know.
 func buildCVideoProfile(profile *VideoProfileInfo, pinner *runtime.Pinner, cProfile *C.VkVideoProfileInfoKHR) error {
 	cProfile.sType = C.VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR
 	cProfile.pNext = nil
@@ -416,11 +454,49 @@ func buildCVideoProfile(profile *VideoProfileInfo, pinner *runtime.Pinner, cProf
 		pinner.Pin(cCodec)
 		cProfile.pNext = unsafe.Pointer(cCodec)
 
-	case VideoCodecOperationDecodeAV1Bit, VideoCodecOperationEncodeAV1Bit:
-		return NewValidationError("VideoCodecOperation", "AV1 requires Vulkan headers >= 1.3.277, which this build does not have")
+	case VideoCodecOperationDecodeAV1Bit:
+		info := profile.DecodeAV1
+		if info == nil {
+			info = &VideoDecodeAV1ProfileInfo{StdProfile: AV1ProfileMain}
+		}
+		cCodec := newPinned[C.VkVideoDecodeAV1ProfileInfoKHR](pinner)
+		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR
+		cCodec.stdProfile = C.StdVideoAV1Profile(info.StdProfile)
+		cCodec.filmGrainSupport = boolToVkBool32(info.FilmGrainSupport)
+		cProfile.pNext = unsafe.Pointer(cCodec)
+
+	case VideoCodecOperationEncodeAV1Bit:
+		info := profile.EncodeAV1
+		if info == nil {
+			info = &VideoEncodeAV1ProfileInfo{StdProfile: AV1ProfileMain}
+		}
+		cCodec := newPinned[C.VkVideoEncodeAV1ProfileInfoKHR](pinner)
+		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR
+		cCodec.stdProfile = C.StdVideoAV1Profile(info.StdProfile)
+		cProfile.pNext = unsafe.Pointer(cCodec)
+
+	default:
+		return NewValidationError("VideoCodecOperation", "must be a single known codec operation")
 	}
 
 	return nil
+}
+
+// buildCVideoProfileList returns a pinned profile list, for images, buffers and
+// queries that are used with video sessions of these profiles.
+func buildCVideoProfileList(profiles []VideoProfileInfo, pinner *runtime.Pinner) (unsafe.Pointer, error) {
+	cProfiles := make([]C.VkVideoProfileInfoKHR, len(profiles))
+	pinner.Pin(&cProfiles[0])
+	for i := range profiles {
+		if err := buildCVideoProfile(&profiles[i], pinner, &cProfiles[i]); err != nil {
+			return nil, err
+		}
+	}
+	cList := newPinned[C.VkVideoProfileListInfoKHR](pinner)
+	cList.sType = C.VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR
+	cList.profileCount = C.uint32_t(len(cProfiles))
+	cList.pProfiles = &cProfiles[0]
+	return unsafe.Pointer(cList), nil
 }
 
 // stdHeaderVersionFor returns the codec Std header version descriptor that
@@ -436,6 +512,10 @@ func stdHeaderVersionFor(op VideoCodecOperationFlags) (*C.VkExtensionProperties,
 		*props = C.stdHeaderH264Encode()
 	case VideoCodecOperationEncodeH265Bit:
 		*props = C.stdHeaderH265Encode()
+	case VideoCodecOperationDecodeAV1Bit:
+		*props = C.stdHeaderAV1Decode()
+	case VideoCodecOperationEncodeAV1Bit:
+		*props = C.stdHeaderAV1Encode()
 	default:
 		return nil, NewValidationError("VideoCodecOperation", "unsupported codec operation for video session creation")
 	}
@@ -467,6 +547,12 @@ type VideoDecodeH264Capabilities struct {
 // (VkVideoDecodeH265CapabilitiesKHR).
 type VideoDecodeH265Capabilities struct {
 	MaxLevelIdc int32
+}
+
+// VideoDecodeAV1Capabilities holds AV1 decode capabilities
+// (VkVideoDecodeAV1CapabilitiesKHR).
+type VideoDecodeAV1Capabilities struct {
+	MaxLevel AV1Level
 }
 
 // VideoEncodeCapabilityFlags represents video encode capability flags
@@ -539,6 +625,35 @@ type VideoEncodeH265Capabilities struct {
 	StdSyntaxFlags                      uint32
 }
 
+// VideoEncodeAV1Capabilities holds AV1 encode capabilities
+// (VkVideoEncodeAV1CapabilitiesKHR).
+type VideoEncodeAV1Capabilities struct {
+	Flags                                         uint32
+	MaxLevel                                      AV1Level
+	CodedPictureAlignment                         Extent2D
+	MaxTiles                                      Extent2D
+	MinTileSize                                   Extent2D
+	MaxTileSize                                   Extent2D
+	SuperblockSizes                               uint32
+	MaxSingleReferenceCount                       uint32
+	SingleReferenceNameMask                       uint32
+	MaxUnidirectionalCompoundReferenceCount       uint32
+	MaxUnidirectionalCompoundGroup1ReferenceCount uint32
+	UnidirectionalCompoundReferenceNameMask       uint32
+	MaxBidirectionalCompoundReferenceCount        uint32
+	MaxBidirectionalCompoundGroup1ReferenceCount  uint32
+	MaxBidirectionalCompoundGroup2ReferenceCount  uint32
+	BidirectionalCompoundReferenceNameMask        uint32
+	MaxTemporalLayerCount                         uint32
+	MaxSpatialLayerCount                          uint32
+	MaxOperatingPoints                            uint32
+	MinQIndex                                     uint32
+	MaxQIndex                                     uint32
+	PrefersGopRemainingFrames                     bool
+	RequiresGopRemainingFrames                    bool
+	StdSyntaxFlags                                uint32
+}
+
 // VideoCapabilities represents video codec capabilities. The codec-specific
 // sub-capabilities are populated according to the profile's codec operation.
 type VideoCapabilities struct {
@@ -555,11 +670,13 @@ type VideoCapabilities struct {
 	Decode     *VideoDecodeCapabilities
 	DecodeH264 *VideoDecodeH264Capabilities
 	DecodeH265 *VideoDecodeH265Capabilities
+	DecodeAV1  *VideoDecodeAV1Capabilities
 
 	// Populated for encode profiles.
 	Encode     *VideoEncodeCapabilities
 	EncodeH264 *VideoEncodeH264Capabilities
 	EncodeH265 *VideoEncodeH265Capabilities
+	EncodeAV1  *VideoEncodeAV1Capabilities
 }
 
 // VideoSessionCreateInfo contains parameters for video session creation
@@ -571,97 +688,52 @@ type VideoSessionCreateInfo struct {
 	ReferencePictureFormat Format
 	MaxDpbSlots            uint32
 	MaxActiveReferences    uint32
+
+	// EncodeMaxLevel limits the codec level of the bitstream an encode session
+	// may produce; nil leaves it to the driver.
+	EncodeMaxLevel *VideoEncodeMaxLevel
 }
 
-// VideoDecodeH264SessionParametersCreateInfo sizes the H.264 decode parameter
-// object (VkVideoDecodeH264SessionParametersCreateInfoKHR). Supplying actual
-// SPS/PPS entries is not yet exposed; entries can be reserved here and the
-// object updated later.
-type VideoDecodeH264SessionParametersCreateInfo struct {
-	MaxStdSPSCount uint32
-	MaxStdPPSCount uint32
+// VideoEncodeMaxLevel holds the maximum level of an encode session. Only the
+// field matching the codec of the session is used.
+type VideoEncodeMaxLevel struct {
+	H264 H264Level
+	H265 H265Level
+	AV1  AV1Level
 }
 
-// VideoDecodeH265SessionParametersCreateInfo sizes the H.265 decode parameter
-// object (VkVideoDecodeH265SessionParametersCreateInfoKHR).
-type VideoDecodeH265SessionParametersCreateInfo struct {
-	MaxStdVPSCount uint32
-	MaxStdSPSCount uint32
-	MaxStdPPSCount uint32
-}
-
-// VideoEncodeH264SessionParametersCreateInfo sizes the H.264 encode parameter
-// object (VkVideoEncodeH264SessionParametersCreateInfoKHR).
-type VideoEncodeH264SessionParametersCreateInfo struct {
-	MaxStdSPSCount uint32
-	MaxStdPPSCount uint32
-}
-
-// VideoEncodeH265SessionParametersCreateInfo sizes the H.265 encode parameter
-// object (VkVideoEncodeH265SessionParametersCreateInfoKHR).
-type VideoEncodeH265SessionParametersCreateInfo struct {
-	MaxStdVPSCount uint32
-	MaxStdSPSCount uint32
-	MaxStdPPSCount uint32
-}
-
-// VideoSessionParametersCreateInfo contains parameters for video session
-// parameters. The Vulkan spec requires the codec-specific create struct
-// matching the session's codec operation to be chained; set exactly one of
-// the codec fields.
-type VideoSessionParametersCreateInfo struct {
-	VideoSession           VideoSession
-	VideoSessionParameters VideoSessionParameters
-
-	// Codec-specific parameter capacities; set the field matching the video
-	// session's codec operation.
-	DecodeH264 *VideoDecodeH264SessionParametersCreateInfo
-	DecodeH265 *VideoDecodeH265SessionParametersCreateInfo
-	EncodeH264 *VideoEncodeH264SessionParametersCreateInfo
-	EncodeH265 *VideoEncodeH265SessionParametersCreateInfo
-}
-
-// VideoPictureResource contains video picture resource information
-type VideoPictureResource struct {
-	ImageView      ImageView
-	ImageLayout    ImageLayout
-	CodedOffset    Offset2D
-	CodedExtent    Extent2D
-	BaseArrayLayer uint32
-}
-
-// VideoDecodeInfo contains parameters for video decode operations.
-//
-// LIMITATION: ReferenceSlots is not yet implemented and is currently
-// ignored by CmdDecodeVideo; supplying reference slots returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
-type VideoDecodeInfo struct {
-	SrcBuffer          Buffer
-	SrcBufferOffset    DeviceSize
-	SrcBufferRange     DeviceSize
-	DstPictureResource VideoPictureResource
-	ReferenceSlots     []struct {
-		SlotIndex   int32
-		ImageView   ImageView
-		ImageLayout ImageLayout
+// buildCVideoEncodeMaxLevel returns the pinned codec-specific session create
+// info holding the level.
+func buildCVideoEncodeMaxLevel(level *VideoEncodeMaxLevel, op VideoCodecOperationFlags, pinner *runtime.Pinner) (unsafe.Pointer, error) {
+	switch op {
+	case VideoCodecOperationEncodeH264Bit:
+		idc, err := level.H264.StdLevelIdc()
+		if err != nil {
+			return nil, err
+		}
+		c := newPinned[C.VkVideoEncodeH264SessionCreateInfoKHR](pinner)
+		c.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_CREATE_INFO_KHR
+		c.useMaxLevelIdc = C.VK_TRUE
+		c.maxLevelIdc = C.StdVideoH264LevelIdc(idc)
+		return unsafe.Pointer(c), nil
+	case VideoCodecOperationEncodeH265Bit:
+		idc, err := level.H265.StdLevelIdc()
+		if err != nil {
+			return nil, err
+		}
+		c := newPinned[C.VkVideoEncodeH265SessionCreateInfoKHR](pinner)
+		c.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_CREATE_INFO_KHR
+		c.useMaxLevelIdc = C.VK_TRUE
+		c.maxLevelIdc = C.StdVideoH265LevelIdc(idc)
+		return unsafe.Pointer(c), nil
+	case VideoCodecOperationEncodeAV1Bit:
+		c := newPinned[C.VkVideoEncodeAV1SessionCreateInfoKHR](pinner)
+		c.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_CREATE_INFO_KHR
+		c.useMaxLevel = C.VK_TRUE
+		c.maxLevel = C.StdVideoAV1Level(level.AV1)
+		return unsafe.Pointer(c), nil
 	}
-}
-
-// VideoEncodeInfo contains parameters for video encode operations.
-//
-// LIMITATION: ReferenceSlots is not yet implemented and is currently
-// ignored by CmdEncodeVideo; supplying reference slots returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
-type VideoEncodeInfo struct {
-	SrcPictureResource VideoPictureResource
-	DstBuffer          Buffer
-	DstBufferOffset    DeviceSize
-	DstBufferRange     DeviceSize
-	ReferenceSlots     []struct {
-		SlotIndex   int32
-		ImageView   ImageView
-		ImageLayout ImageLayout
-	}
+	return nil, NewValidationError("createInfo.EncodeMaxLevel", "is only valid for encode sessions")
 }
 
 // LoadVideoInstanceFunctions loads video extension functions that require a Vulkan instance.
@@ -669,26 +741,49 @@ type VideoEncodeInfo struct {
 // This function MUST be called after creating a Vulkan instance and before using any video-related
 // functionality. If this function is not called, all video API calls will fail.
 //
-// This function is thread-safe. The underlying C function pointers are loaded exactly once;
-// subsequent calls return the cached result. Note that only one instance is supported at a time.
+// This function is thread-safe. Once loading has succeeded, subsequent calls return true without
+// loading again; a failed load is retried. Note that only one instance is supported at a time.
+// The functions are unloaded automatically when that instance is destroyed.
 // If you need to reload for a different instance, use ResetVideoInstanceFunctions first.
 //
 // Returns false if the video extension functions could not be loaded (e.g., if the Vulkan
 // implementation does not support the VK_KHR_video_queue extension).
 func LoadVideoInstanceFunctions(instance Instance) bool {
-	videoInstanceOnce.Do(func() {
-		videoInstanceLoaded = C.loadVideoInstanceFunctions(C.VkInstance(instance)) != 0
-	})
-	return videoInstanceLoaded
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if videoInstance != nil {
+		return true
+	}
+	if instance == nil {
+		return false
+	}
+	if C.loadVideoInstanceFunctions(C.VkInstance(instance)) == 0 {
+		C.unloadVideoInstancePointers()
+		return false
+	}
+	videoInstance = instance
+	return true
+}
+
+// unloadVideoInstanceFunctions drops the function pointers if they belong to
+// an instance that is being destroyed.
+func unloadVideoInstanceFunctions(instance Instance) {
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if instance != nil && videoInstance == instance {
+		C.unloadVideoInstancePointers()
+		videoInstance = nil
+	}
 }
 
 // ResetVideoInstanceFunctions resets the instance function loader so that
 // LoadVideoInstanceFunctions can be called again with a different instance.
-// This is NOT thread-safe and must not be called concurrently with
-// LoadVideoInstanceFunctions or any video API calls.
+// It must not be called concurrently with any video API calls.
 func ResetVideoInstanceFunctions() {
-	videoInstanceOnce = sync.Once{}
-	videoInstanceLoaded = false
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	C.unloadVideoInstancePointers()
+	videoInstance = nil
 }
 
 // LoadVideoDeviceFunctions loads video extension functions that require a Vulkan device.
@@ -696,25 +791,53 @@ func ResetVideoInstanceFunctions() {
 // This function MUST be called after creating a logical device and before using any video-related
 // functionality. If this function is not called, all video API calls will fail.
 //
-// This function is thread-safe. The underlying C function pointers are loaded exactly once;
-// subsequent calls return the cached result. Note that only one device is supported at a time.
+// This function is thread-safe. Once loading has succeeded, subsequent calls return true without
+// loading again; a failed load is retried. Note that only one device is supported at a time.
+// The functions are unloaded automatically when that device is destroyed.
 // If you need to reload for a different device, use ResetVideoDeviceFunctions first.
-// Returns false if any video extension function could not be loaded. This indicates the device
-// does not fully support the VK_KHR_video_queue extension.
+//
+// Returns false if the device was not created with VK_KHR_video_queue and at least one of
+// VK_KHR_video_decode_queue and VK_KHR_video_encode_queue.
 func LoadVideoDeviceFunctions(device Device) bool {
-	videoDeviceOnce.Do(func() {
-		videoDeviceLoaded = C.loadVideoDeviceFunctions(C.VkDevice(device)) != 0
-	})
-	return videoDeviceLoaded
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if videoDevice != nil {
+		return true
+	}
+	if device == nil {
+		return false
+	}
+	if C.loadVideoDeviceFunctions(C.VkDevice(device)) == 0 {
+		C.unloadVideoDevicePointers()
+		return false
+	}
+	videoDevice = device
+	return true
+}
+
+// unloadVideoSessionFunctions drops the function pointers if they belong to a
+// device that is being destroyed.
+func unloadVideoSessionFunctions(device Device) {
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if device != nil && videoDevice == device {
+		C.unloadVideoDevicePointers()
+		videoDevice = nil
+	}
 }
 
 // ResetVideoDeviceFunctions resets the device function loader so that
 // LoadVideoDeviceFunctions can be called again with a different device.
-// This is NOT thread-safe and must not be called concurrently with
-// LoadVideoDeviceFunctions or any video API calls.
+// It must not be called concurrently with any video API calls.
 func ResetVideoDeviceFunctions() {
-	videoDeviceOnce = sync.Once{}
-	videoDeviceLoaded = false
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	C.unloadVideoDevicePointers()
+	videoDevice = nil
+}
+
+func extent2DFromC(c C.VkExtent2D) Extent2D {
+	return Extent2D{Width: uint32(c.width), Height: uint32(c.height)}
 }
 
 // GetVideoCapabilities retrieves video codec capabilities for a physical device
@@ -745,9 +868,11 @@ func GetVideoCapabilities(physicalDevice PhysicalDevice, videoProfile *VideoProf
 	var cDecodeCaps *C.VkVideoDecodeCapabilitiesKHR
 	var cDecodeH264Caps *C.VkVideoDecodeH264CapabilitiesKHR
 	var cDecodeH265Caps *C.VkVideoDecodeH265CapabilitiesKHR
+	var cDecodeAV1Caps *C.VkVideoDecodeAV1CapabilitiesKHR
 	var cEncodeCaps *C.VkVideoEncodeCapabilitiesKHR
 	var cEncodeH264Caps *C.VkVideoEncodeH264CapabilitiesKHR
 	var cEncodeH265Caps *C.VkVideoEncodeH265CapabilitiesKHR
+	var cEncodeAV1Caps *C.VkVideoEncodeAV1CapabilitiesKHR
 	switch videoProfile.VideoCodecOperation {
 	case VideoCodecOperationDecodeH264Bit:
 		cDecodeH264Caps = new(C.VkVideoDecodeH264CapabilitiesKHR)
@@ -788,6 +913,22 @@ func GetVideoCapabilities(physicalDevice PhysicalDevice, videoProfile *VideoProf
 		cEncodeCaps.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR
 		cEncodeCaps.pNext = unsafe.Pointer(cEncodeH265Caps)
 		pinner.Pin(cEncodeCaps)
+		cCaps.pNext = unsafe.Pointer(cEncodeCaps)
+	case VideoCodecOperationDecodeAV1Bit:
+		cDecodeAV1Caps = newPinned[C.VkVideoDecodeAV1CapabilitiesKHR](&pinner)
+		cDecodeAV1Caps.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR
+
+		cDecodeCaps = newPinned[C.VkVideoDecodeCapabilitiesKHR](&pinner)
+		cDecodeCaps.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR
+		cDecodeCaps.pNext = unsafe.Pointer(cDecodeAV1Caps)
+		cCaps.pNext = unsafe.Pointer(cDecodeCaps)
+	case VideoCodecOperationEncodeAV1Bit:
+		cEncodeAV1Caps = newPinned[C.VkVideoEncodeAV1CapabilitiesKHR](&pinner)
+		cEncodeAV1Caps.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR
+
+		cEncodeCaps = newPinned[C.VkVideoEncodeCapabilitiesKHR](&pinner)
+		cEncodeCaps.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR
+		cEncodeCaps.pNext = unsafe.Pointer(cEncodeAV1Caps)
 		cCaps.pNext = unsafe.Pointer(cEncodeCaps)
 	}
 
@@ -835,6 +976,37 @@ func GetVideoCapabilities(physicalDevice PhysicalDevice, videoProfile *VideoProf
 	}
 	if cDecodeH265Caps != nil {
 		caps.DecodeH265 = &VideoDecodeH265Capabilities{MaxLevelIdc: int32(cDecodeH265Caps.maxLevelIdc)}
+	}
+	if cDecodeAV1Caps != nil {
+		caps.DecodeAV1 = &VideoDecodeAV1Capabilities{MaxLevel: AV1Level(cDecodeAV1Caps.maxLevel)}
+	}
+	if cEncodeAV1Caps != nil {
+		caps.EncodeAV1 = &VideoEncodeAV1Capabilities{
+			Flags:                                   uint32(cEncodeAV1Caps.flags),
+			MaxLevel:                                AV1Level(cEncodeAV1Caps.maxLevel),
+			CodedPictureAlignment:                   extent2DFromC(cEncodeAV1Caps.codedPictureAlignment),
+			MaxTiles:                                extent2DFromC(cEncodeAV1Caps.maxTiles),
+			MinTileSize:                             extent2DFromC(cEncodeAV1Caps.minTileSize),
+			MaxTileSize:                             extent2DFromC(cEncodeAV1Caps.maxTileSize),
+			SuperblockSizes:                         uint32(cEncodeAV1Caps.superblockSizes),
+			MaxSingleReferenceCount:                 uint32(cEncodeAV1Caps.maxSingleReferenceCount),
+			SingleReferenceNameMask:                 uint32(cEncodeAV1Caps.singleReferenceNameMask),
+			MaxUnidirectionalCompoundReferenceCount: uint32(cEncodeAV1Caps.maxUnidirectionalCompoundReferenceCount),
+			MaxUnidirectionalCompoundGroup1ReferenceCount: uint32(cEncodeAV1Caps.maxUnidirectionalCompoundGroup1ReferenceCount),
+			UnidirectionalCompoundReferenceNameMask:       uint32(cEncodeAV1Caps.unidirectionalCompoundReferenceNameMask),
+			MaxBidirectionalCompoundReferenceCount:        uint32(cEncodeAV1Caps.maxBidirectionalCompoundReferenceCount),
+			MaxBidirectionalCompoundGroup1ReferenceCount:  uint32(cEncodeAV1Caps.maxBidirectionalCompoundGroup1ReferenceCount),
+			MaxBidirectionalCompoundGroup2ReferenceCount:  uint32(cEncodeAV1Caps.maxBidirectionalCompoundGroup2ReferenceCount),
+			BidirectionalCompoundReferenceNameMask:        uint32(cEncodeAV1Caps.bidirectionalCompoundReferenceNameMask),
+			MaxTemporalLayerCount:                         uint32(cEncodeAV1Caps.maxTemporalLayerCount),
+			MaxSpatialLayerCount:                          uint32(cEncodeAV1Caps.maxSpatialLayerCount),
+			MaxOperatingPoints:                            uint32(cEncodeAV1Caps.maxOperatingPoints),
+			MinQIndex:                                     uint32(cEncodeAV1Caps.minQIndex),
+			MaxQIndex:                                     uint32(cEncodeAV1Caps.maxQIndex),
+			PrefersGopRemainingFrames:                     vkBool32ToBool(cEncodeAV1Caps.prefersGopRemainingFrames),
+			RequiresGopRemainingFrames:                    vkBool32ToBool(cEncodeAV1Caps.requiresGopRemainingFrames),
+			StdSyntaxFlags:                                uint32(cEncodeAV1Caps.stdSyntaxFlags),
+		}
 	}
 	if cEncodeCaps != nil {
 		caps.Encode = &VideoEncodeCapabilities{
@@ -940,6 +1112,12 @@ func CreateVideoSession(device Device, createInfo *VideoSessionCreateInfo) (Vide
 	cCreateInfo.maxDpbSlots = C.uint32_t(createInfo.MaxDpbSlots)
 	cCreateInfo.maxActiveReferencePictures = C.uint32_t(createInfo.MaxActiveReferences)
 	cCreateInfo.pStdHeaderVersion = cStdHeader
+	if createInfo.EncodeMaxLevel != nil {
+		cCreateInfo.pNext, err = buildCVideoEncodeMaxLevel(createInfo.EncodeMaxLevel, createInfo.VideoProfile.VideoCodecOperation, &pinner)
+		if err != nil {
+			return VideoSession(NullHandle), err
+		}
+	}
 
 	var videoSession C.VkVideoSessionKHR
 	result := Result(C.call_vkCreateVideoSessionKHR(
@@ -953,6 +1131,7 @@ func CreateVideoSession(device Device, createInfo *VideoSessionCreateInfo) (Vide
 		return VideoSession(NullHandle), NewVulkanError(result, "CreateVideoSession", "failed to create video session")
 	}
 
+	trackResource("VideoSession", unsafe.Pointer(videoSession))
 	return VideoSession(videoSession), nil
 }
 
@@ -961,6 +1140,7 @@ func DestroyVideoSession(device Device, videoSession VideoSession) {
 	if device == nil || videoSession == VideoSession(NullHandle) {
 		return
 	}
+	untrackResource("VideoSession", unsafe.Pointer(videoSession))
 	C.call_vkDestroyVideoSessionKHR(C.VkDevice(device), C.VkVideoSessionKHR(videoSession), nil)
 }
 
@@ -1000,40 +1180,19 @@ func GetVideoSessionMemoryBindRequirements(device Device, videoSession VideoSess
 		return nil, NewValidationError("videoSession", "cannot be null")
 	}
 
-	var memReqCount C.uint32_t
-	result := Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
-		C.VkDevice(device),
-		C.VkVideoSessionKHR(videoSession),
-		&memReqCount,
-		nil,
-	))
-
-	if result != Success {
-		return nil, NewVulkanError(result, "GetVideoSessionMemoryRequirements", "failed to get memory requirements count")
+	cMemReqs, err := enumerateVk("GetVideoSessionMemoryRequirements", "memory requirements",
+		func(req *C.VkVideoSessionMemoryRequirementsKHR) {
+			req.sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR
+		},
+		func(count *C.uint32_t, items *C.VkVideoSessionMemoryRequirementsKHR) Result {
+			return Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
+				C.VkDevice(device), C.VkVideoSessionKHR(videoSession), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
 
-	if memReqCount == 0 {
-		return []VideoSessionMemoryRequirements{}, nil
-	}
-
-	cMemReqs := make([]C.VkVideoSessionMemoryRequirementsKHR, memReqCount)
-	for i := range cMemReqs {
-		cMemReqs[i].sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR
-		cMemReqs[i].pNext = nil
-	}
-
-	result = Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
-		C.VkDevice(device),
-		C.VkVideoSessionKHR(videoSession),
-		&memReqCount,
-		&cMemReqs[0],
-	))
-
-	if result != Success {
-		return nil, NewVulkanError(result, "GetVideoSessionMemoryRequirements", "failed to get memory requirements")
-	}
-
-	memReqs := make([]VideoSessionMemoryRequirements, memReqCount)
+	memReqs := make([]VideoSessionMemoryRequirements, len(cMemReqs))
 	for i := range memReqs {
 		memReqs[i] = VideoSessionMemoryRequirements{
 			MemoryBindIndex: uint32(cMemReqs[i].memoryBindIndex),
@@ -1101,49 +1260,13 @@ func CreateVideoSessionParameters(device Device, createInfo *VideoSessionParamet
 		return VideoSessionParameters(NullHandle), NewValidationError("createInfo", "cannot be nil")
 	}
 
-	// Chain the codec-specific parameter create struct; it lives on the Go
-	// heap and must be pinned for the duration of the call.
+	// The codec-specific structs live on the Go heap and must be pinned for the
+	// duration of the call.
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
-
-	var cCreateInfo C.VkVideoSessionParametersCreateInfoKHR
-	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR
-	cCreateInfo.pNext = nil
-	cCreateInfo.flags = 0
-	cCreateInfo.videoSessionParametersTemplate = C.VkVideoSessionParametersKHR(createInfo.VideoSessionParameters)
-	cCreateInfo.videoSession = C.VkVideoSessionKHR(createInfo.VideoSession)
-
-	switch {
-	case createInfo.DecodeH264 != nil:
-		cCodec := new(C.VkVideoDecodeH264SessionParametersCreateInfoKHR)
-		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR
-		cCodec.maxStdSPSCount = C.uint32_t(createInfo.DecodeH264.MaxStdSPSCount)
-		cCodec.maxStdPPSCount = C.uint32_t(createInfo.DecodeH264.MaxStdPPSCount)
-		pinner.Pin(cCodec)
-		cCreateInfo.pNext = unsafe.Pointer(cCodec)
-	case createInfo.DecodeH265 != nil:
-		cCodec := new(C.VkVideoDecodeH265SessionParametersCreateInfoKHR)
-		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR
-		cCodec.maxStdVPSCount = C.uint32_t(createInfo.DecodeH265.MaxStdVPSCount)
-		cCodec.maxStdSPSCount = C.uint32_t(createInfo.DecodeH265.MaxStdSPSCount)
-		cCodec.maxStdPPSCount = C.uint32_t(createInfo.DecodeH265.MaxStdPPSCount)
-		pinner.Pin(cCodec)
-		cCreateInfo.pNext = unsafe.Pointer(cCodec)
-	case createInfo.EncodeH264 != nil:
-		cCodec := new(C.VkVideoEncodeH264SessionParametersCreateInfoKHR)
-		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR
-		cCodec.maxStdSPSCount = C.uint32_t(createInfo.EncodeH264.MaxStdSPSCount)
-		cCodec.maxStdPPSCount = C.uint32_t(createInfo.EncodeH264.MaxStdPPSCount)
-		pinner.Pin(cCodec)
-		cCreateInfo.pNext = unsafe.Pointer(cCodec)
-	case createInfo.EncodeH265 != nil:
-		cCodec := new(C.VkVideoEncodeH265SessionParametersCreateInfoKHR)
-		cCodec.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR
-		cCodec.maxStdVPSCount = C.uint32_t(createInfo.EncodeH265.MaxStdVPSCount)
-		cCodec.maxStdSPSCount = C.uint32_t(createInfo.EncodeH265.MaxStdSPSCount)
-		cCodec.maxStdPPSCount = C.uint32_t(createInfo.EncodeH265.MaxStdPPSCount)
-		pinner.Pin(cCodec)
-		cCreateInfo.pNext = unsafe.Pointer(cCodec)
+	cCreateInfo, err := buildCVideoSessionParametersCreateInfo(createInfo, &pinner)
+	if err != nil {
+		return VideoSessionParameters(NullHandle), err
 	}
 
 	var videoSessionParams C.VkVideoSessionParametersKHR
@@ -1158,6 +1281,7 @@ func CreateVideoSessionParameters(device Device, createInfo *VideoSessionParamet
 		return VideoSessionParameters(NullHandle), NewVulkanError(result, "CreateVideoSessionParameters", "failed to create video session parameters")
 	}
 
+	trackResource("VideoSessionParameters", unsafe.Pointer(videoSessionParams))
 	return VideoSessionParameters(videoSessionParams), nil
 }
 
@@ -1166,20 +1290,15 @@ func DestroyVideoSessionParameters(device Device, videoSessionParameters VideoSe
 	if device == nil || videoSessionParameters == VideoSessionParameters(NullHandle) {
 		return
 	}
+	untrackResource("VideoSessionParameters", unsafe.Pointer(videoSessionParameters))
 	C.call_vkDestroyVideoSessionParametersKHR(C.VkDevice(device), C.VkVideoSessionParametersKHR(videoSessionParameters), nil)
-}
-
-// VideoCodingControlInfo contains video coding control information
-type VideoCodingControlInfo struct {
-	Flags uint32
 }
 
 // CmdBeginVideoCoding begins video coding operations in a command buffer.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 //
-// LIMITATION: reference slots cannot be bound yet (referenceSlotCount is
-// always zero), so DPB-based decode/encode is not possible.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
+// A session must be reset with CmdControlVideoCodingReset (or
+// VideoCodingControlResetBit) in the first scope that uses it.
 func CmdBeginVideoCoding(commandBuffer CommandBuffer, beginInfo *VideoBeginCodingInfo) error {
 	if commandBuffer == nil {
 		return NewValidationError("commandBuffer", "cannot be nil")
@@ -1188,14 +1307,12 @@ func CmdBeginVideoCoding(commandBuffer CommandBuffer, beginInfo *VideoBeginCodin
 		return NewValidationError("beginInfo", "cannot be nil")
 	}
 
-	var cBeginInfo C.VkVideoBeginCodingInfoKHR
-	cBeginInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR
-	cBeginInfo.pNext = nil
-	cBeginInfo.flags = 0
-	cBeginInfo.videoSession = C.VkVideoSessionKHR(beginInfo.VideoSession)
-	cBeginInfo.videoSessionParameters = C.VkVideoSessionParametersKHR(beginInfo.VideoSessionParameters)
-	cBeginInfo.referenceSlotCount = 0
-	cBeginInfo.pReferenceSlots = nil
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cBeginInfo, err := buildCVideoBeginCodingInfo(beginInfo, &pinner)
+	if err != nil {
+		return err
+	}
 
 	if C.call_vkCmdBeginVideoCodingKHR(C.VkCommandBuffer(commandBuffer), &cBeginInfo) == 0 {
 		return NewVulkanError(ErrorExtensionNotPresent, "CmdBeginVideoCoding", "video extension not loaded - call LoadVideoDeviceFunctions first")
@@ -1203,13 +1320,6 @@ func CmdBeginVideoCoding(commandBuffer CommandBuffer, beginInfo *VideoBeginCodin
 	return nil
 }
 
-// VideoBeginCodingInfo contains video begin coding information
-type VideoBeginCodingInfo struct {
-	VideoSession           VideoSession
-	VideoSessionParameters VideoSessionParameters
-}
-
-// CmdEndVideoCoding executes the operation
 // CmdEndVideoCoding ends video coding operations in a command buffer.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 func CmdEndVideoCoding(commandBuffer CommandBuffer) error {
@@ -1228,8 +1338,8 @@ func CmdEndVideoCoding(commandBuffer CommandBuffer) error {
 	return nil
 }
 
-// CmdControlVideoCoding executes the operation
-// CmdControlVideoCoding controls video coding operations.
+// CmdControlVideoCoding resets a video session or changes the rate control or
+// quality level of an encode session.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 func CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCodingControlInfo) error {
 	if commandBuffer == nil {
@@ -1239,10 +1349,12 @@ func CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCoding
 		return NewValidationError("controlInfo", "cannot be nil")
 	}
 
-	var cControlInfo C.VkVideoCodingControlInfoKHR
-	cControlInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR
-	cControlInfo.pNext = nil
-	cControlInfo.flags = C.VkVideoCodingControlFlagsKHR(controlInfo.Flags)
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cControlInfo, err := buildCVideoCodingControlInfo(controlInfo, &pinner)
+	if err != nil {
+		return err
+	}
 
 	if C.call_vkCmdControlVideoCodingKHR(C.VkCommandBuffer(commandBuffer), &cControlInfo) == 0 {
 		return NewVulkanError(ErrorExtensionNotPresent, "CmdControlVideoCoding", "video extension not loaded - call LoadVideoDeviceFunctions first")
@@ -1253,11 +1365,7 @@ func CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCoding
 // CmdDecodeVideo performs video decode operation in a command buffer.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 //
-// LIMITATION: the mandatory codec-specific picture info (e.g.
-// VkVideoDecodeH264PictureInfoKHR) and reference slots are not yet
-// implemented, so the recorded command does not satisfy Vulkan valid usage
-// for real frame decoding. Supplying ReferenceSlots returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
+// It must be recorded between CmdBeginVideoCoding and CmdEndVideoCoding.
 func CmdDecodeVideo(commandBuffer CommandBuffer, decodeInfo *VideoDecodeInfo) error {
 	if commandBuffer == nil {
 		return NewValidationError("commandBuffer", "cannot be nil")
@@ -1265,34 +1373,15 @@ func CmdDecodeVideo(commandBuffer CommandBuffer, decodeInfo *VideoDecodeInfo) er
 	if decodeInfo == nil {
 		return NewValidationError("decodeInfo", "cannot be nil")
 	}
-	if len(decodeInfo.ReferenceSlots) > 0 {
-		return NewValidationError("decodeInfo.ReferenceSlots", "reference slots are not yet implemented (see issue #122)")
+
+	// The nested structs live on the Go heap and must be pinned for the
+	// duration of the call.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cDecodeInfo, err := buildCVideoDecodeInfo(decodeInfo, &pinner)
+	if err != nil {
+		return err
 	}
-
-	var cDecodeInfo C.VkVideoDecodeInfoKHR
-	cDecodeInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR
-	cDecodeInfo.pNext = nil
-	cDecodeInfo.flags = 0
-	cDecodeInfo.srcBuffer = C.VkBuffer(decodeInfo.SrcBuffer)
-	cDecodeInfo.srcBufferOffset = C.VkDeviceSize(decodeInfo.SrcBufferOffset)
-	cDecodeInfo.srcBufferRange = C.VkDeviceSize(decodeInfo.SrcBufferRange)
-
-	// Setup destination picture resource
-	var cDstPictureResource C.VkVideoPictureResourceInfoKHR
-	cDstPictureResource.sType = C.VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR
-	cDstPictureResource.pNext = nil
-	cDstPictureResource.codedOffset.x = C.int32_t(decodeInfo.DstPictureResource.CodedOffset.X)
-	cDstPictureResource.codedOffset.y = C.int32_t(decodeInfo.DstPictureResource.CodedOffset.Y)
-	cDstPictureResource.codedExtent.width = C.uint32_t(decodeInfo.DstPictureResource.CodedExtent.Width)
-	cDstPictureResource.codedExtent.height = C.uint32_t(decodeInfo.DstPictureResource.CodedExtent.Height)
-	cDstPictureResource.baseArrayLayer = C.uint32_t(decodeInfo.DstPictureResource.BaseArrayLayer)
-	cDstPictureResource.imageViewBinding = C.VkImageView(decodeInfo.DstPictureResource.ImageView)
-
-	cDecodeInfo.dstPictureResource = cDstPictureResource
-	// Reference slots are rejected above until implemented (issue #122).
-	cDecodeInfo.pSetupReferenceSlot = nil
-	cDecodeInfo.referenceSlotCount = 0
-	cDecodeInfo.pReferenceSlots = nil
 
 	if C.call_vkCmdDecodeVideoKHR(C.VkCommandBuffer(commandBuffer), &cDecodeInfo) == 0 {
 		return NewVulkanError(ErrorExtensionNotPresent, "CmdDecodeVideo", "video extension not loaded - call LoadVideoDeviceFunctions first")
@@ -1303,11 +1392,7 @@ func CmdDecodeVideo(commandBuffer CommandBuffer, decodeInfo *VideoDecodeInfo) er
 // CmdEncodeVideo performs video encode operation in a command buffer.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 //
-// LIMITATION: the mandatory codec-specific picture info (e.g.
-// VkVideoEncodeH264PictureInfoKHR) and reference slots are not yet
-// implemented, so the recorded command does not satisfy Vulkan valid usage
-// for real frame encoding. Supplying ReferenceSlots returns an error.
-// See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
+// It must be recorded between CmdBeginVideoCoding and CmdEndVideoCoding.
 func CmdEncodeVideo(commandBuffer CommandBuffer, encodeInfo *VideoEncodeInfo) error {
 	if commandBuffer == nil {
 		return NewValidationError("commandBuffer", "cannot be nil")
@@ -1315,34 +1400,15 @@ func CmdEncodeVideo(commandBuffer CommandBuffer, encodeInfo *VideoEncodeInfo) er
 	if encodeInfo == nil {
 		return NewValidationError("encodeInfo", "cannot be nil")
 	}
-	if len(encodeInfo.ReferenceSlots) > 0 {
-		return NewValidationError("encodeInfo.ReferenceSlots", "reference slots are not yet implemented (see issue #122)")
+
+	// The nested structs live on the Go heap and must be pinned for the
+	// duration of the call.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	cEncodeInfo, err := buildCVideoEncodeInfo(encodeInfo, &pinner)
+	if err != nil {
+		return err
 	}
-
-	var cEncodeInfo C.VkVideoEncodeInfoKHR
-	cEncodeInfo.sType = C.VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR
-	cEncodeInfo.pNext = nil
-	cEncodeInfo.flags = 0
-
-	// Setup source picture resource
-	var cSrcPictureResource C.VkVideoPictureResourceInfoKHR
-	cSrcPictureResource.sType = C.VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR
-	cSrcPictureResource.pNext = nil
-	cSrcPictureResource.codedOffset.x = C.int32_t(encodeInfo.SrcPictureResource.CodedOffset.X)
-	cSrcPictureResource.codedOffset.y = C.int32_t(encodeInfo.SrcPictureResource.CodedOffset.Y)
-	cSrcPictureResource.codedExtent.width = C.uint32_t(encodeInfo.SrcPictureResource.CodedExtent.Width)
-	cSrcPictureResource.codedExtent.height = C.uint32_t(encodeInfo.SrcPictureResource.CodedExtent.Height)
-	cSrcPictureResource.baseArrayLayer = C.uint32_t(encodeInfo.SrcPictureResource.BaseArrayLayer)
-	cSrcPictureResource.imageViewBinding = C.VkImageView(encodeInfo.SrcPictureResource.ImageView)
-
-	cEncodeInfo.srcPictureResource = cSrcPictureResource
-	// Reference slots are rejected above until implemented (issue #122).
-	cEncodeInfo.pSetupReferenceSlot = nil
-	cEncodeInfo.referenceSlotCount = 0
-	cEncodeInfo.pReferenceSlots = nil
-	cEncodeInfo.dstBuffer = C.VkBuffer(encodeInfo.DstBuffer)
-	cEncodeInfo.dstBufferOffset = C.VkDeviceSize(encodeInfo.DstBufferOffset)
-	cEncodeInfo.dstBufferRange = C.VkDeviceSize(encodeInfo.DstBufferRange)
 
 	if C.call_vkCmdEncodeVideoKHR(C.VkCommandBuffer(commandBuffer), &cEncodeInfo) == 0 {
 		return NewVulkanError(ErrorExtensionNotPresent, "CmdEncodeVideo", "video extension not loaded - call LoadVideoDeviceFunctions first")

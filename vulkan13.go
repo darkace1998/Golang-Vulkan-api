@@ -71,6 +71,9 @@ func makeCRenderingAttachmentInfo(attachment *RenderingAttachmentInfo) C.VkRende
 
 // CmdBeginRendering begins a render pass instance with dynamic rendering
 func CmdBeginRendering(commandBuffer CommandBuffer, renderingInfo *RenderingInfo) {
+	if commandBuffer == nil || renderingInfo == nil {
+		return
+	}
 	cRenderingInfo := C.VkRenderingInfo{
 		sType:      C.VK_STRUCTURE_TYPE_RENDERING_INFO,
 		pNext:      nil,
@@ -117,6 +120,9 @@ func CmdBeginRendering(commandBuffer CommandBuffer, renderingInfo *RenderingInfo
 
 // CmdEndRendering ends a render pass instance with dynamic rendering
 func CmdEndRendering(commandBuffer CommandBuffer) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdEndRendering(C.VkCommandBuffer(commandBuffer))
 }
 
@@ -182,10 +188,15 @@ const (
 	PipelineStage2IndexInput                   PipelineStageFlags2 = 0x1000000000
 	PipelineStage2VertexAttributeInput         PipelineStageFlags2 = 0x2000000000
 	PipelineStage2PreRasterizationShaders      PipelineStageFlags2 = 0x4000000000
+	PipelineStage2VideoDecodeKHR               PipelineStageFlags2 = 0x04000000
+	PipelineStage2VideoEncodeKHR               PipelineStageFlags2 = 0x08000000
 )
 
 // QueueSubmit2 submits command buffers to a queue with enhanced synchronization
 func QueueSubmit2(queue Queue, submitInfos []SubmitInfo2, fence Fence) error {
+	if queue == nil {
+		return NewValidationError("queue", "cannot be nil")
+	}
 	// Nested info arrays must be pinned because their addresses are stored
 	// inside cSubmitInfos, which is Go memory passed to C (cgo pointer rules).
 	var pinner runtime.Pinner
@@ -267,7 +278,7 @@ func QueueSubmit2(queue Queue, submitInfos []SubmitInfo2, fence Fence) error {
 	)
 
 	if result != C.VK_SUCCESS {
-		return Result(result)
+		return NewVulkanError(Result(result), "QueueSubmit2", "Vulkan queue submit failed")
 	}
 	return nil
 }
@@ -280,21 +291,33 @@ func QueueSubmit2(queue Queue, submitInfos []SubmitInfo2, fence Fence) error {
 
 // CmdSetCullMode sets the cull mode dynamically
 func CmdSetCullMode(commandBuffer CommandBuffer, cullMode CullModeFlags) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetCullMode(C.VkCommandBuffer(commandBuffer), C.VkCullModeFlags(cullMode))
 }
 
 // CmdSetFrontFace sets the front face orientation dynamically
 func CmdSetFrontFace(commandBuffer CommandBuffer, frontFace FrontFace) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetFrontFace(C.VkCommandBuffer(commandBuffer), C.VkFrontFace(frontFace))
 }
 
 // CmdSetPrimitiveTopology sets the primitive topology dynamically
 func CmdSetPrimitiveTopology(commandBuffer CommandBuffer, primitiveTopology PrimitiveTopology) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetPrimitiveTopology(C.VkCommandBuffer(commandBuffer), C.VkPrimitiveTopology(primitiveTopology))
 }
 
 // CmdSetViewportWithCount sets viewports with count dynamically
 func CmdSetViewportWithCount(commandBuffer CommandBuffer, viewports []Viewport) {
+	if commandBuffer == nil {
+		return
+	}
 	if len(viewports) == 0 {
 		return
 	}
@@ -313,6 +336,9 @@ func CmdSetViewportWithCount(commandBuffer CommandBuffer, viewports []Viewport) 
 
 // CmdSetScissorWithCount sets scissor rectangles with count dynamically
 func CmdSetScissorWithCount(commandBuffer CommandBuffer, scissors []Rect2D) {
+	if commandBuffer == nil {
+		return
+	}
 	if len(scissors) == 0 {
 		return
 	}
@@ -331,14 +357,25 @@ func CmdSetScissorWithCount(commandBuffer CommandBuffer, scissors []Rect2D) {
 
 // CmdBindVertexBuffers2 binds vertex buffers with extended parameters.
 // offsets must have the same length as buffers (pOffsets is required by the
-// Vulkan spec); sizes and strides are optional and may be nil.
+// Vulkan spec); sizes and strides are optional and may be nil, but must have
+// the same length as buffers otherwise. A call that violates this is ignored.
 func CmdBindVertexBuffers2(commandBuffer CommandBuffer, firstBinding uint32, buffers []Buffer, offsets []DeviceSize, sizes []DeviceSize, strides []DeviceSize) {
+	if commandBuffer == nil {
+		return
+	}
 	if len(buffers) == 0 {
 		return
 	}
 	// pOffsets is a required parameter: passing NULL would make the driver
 	// dereference a null pointer.
 	if len(offsets) != len(buffers) {
+		return
+	}
+	// The driver reads one entry per buffer from the optional arrays.
+	if len(sizes) != 0 && len(sizes) != len(buffers) {
+		return
+	}
+	if len(strides) != 0 && len(strides) != len(buffers) {
 		return
 	}
 
@@ -399,31 +436,49 @@ func CmdBindVertexBuffers2(commandBuffer CommandBuffer, firstBinding uint32, buf
 
 // CmdSetDepthTestEnable sets depth test enable state dynamically
 func CmdSetDepthTestEnable(commandBuffer CommandBuffer, depthTestEnable bool) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetDepthTestEnable(C.VkCommandBuffer(commandBuffer), boolToVkBool32(depthTestEnable))
 }
 
 // CmdSetDepthWriteEnable sets depth write enable state dynamically
 func CmdSetDepthWriteEnable(commandBuffer CommandBuffer, depthWriteEnable bool) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetDepthWriteEnable(C.VkCommandBuffer(commandBuffer), boolToVkBool32(depthWriteEnable))
 }
 
 // CmdSetDepthCompareOp sets depth compare operation dynamically
 func CmdSetDepthCompareOp(commandBuffer CommandBuffer, depthCompareOp CompareOp) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetDepthCompareOp(C.VkCommandBuffer(commandBuffer), C.VkCompareOp(depthCompareOp))
 }
 
 // CmdSetDepthBoundsTestEnable sets depth bounds test enable state dynamically
 func CmdSetDepthBoundsTestEnable(commandBuffer CommandBuffer, depthBoundsTestEnable bool) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetDepthBoundsTestEnable(C.VkCommandBuffer(commandBuffer), boolToVkBool32(depthBoundsTestEnable))
 }
 
 // CmdSetStencilTestEnable sets stencil test enable state dynamically
 func CmdSetStencilTestEnable(commandBuffer CommandBuffer, stencilTestEnable bool) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetStencilTestEnable(C.VkCommandBuffer(commandBuffer), boolToVkBool32(stencilTestEnable))
 }
 
 // CmdSetStencilOp sets stencil operation dynamically
 func CmdSetStencilOp(commandBuffer CommandBuffer, faceMask StencilFaceFlags, failOp, passOp, depthFailOp StencilOp, compareOp CompareOp) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdSetStencilOp(
 		C.VkCommandBuffer(commandBuffer),
 		C.VkStencilFaceFlags(faceMask),
@@ -448,6 +503,12 @@ type PrivateDataSlotCreateInfo struct {
 
 // CreatePrivateDataSlot creates a private data slot
 func CreatePrivateDataSlot(device Device, createInfo *PrivateDataSlotCreateInfo) (PrivateDataSlot, error) {
+	if device == nil {
+		return PrivateDataSlot(nil), NewValidationError("device", "cannot be nil")
+	}
+	if createInfo == nil {
+		return PrivateDataSlot(nil), NewValidationError("createInfo", "cannot be nil")
+	}
 	cCreateInfo := C.VkPrivateDataSlotCreateInfo{
 		sType: C.VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO,
 		pNext: nil,
@@ -463,9 +524,10 @@ func CreatePrivateDataSlot(device Device, createInfo *PrivateDataSlotCreateInfo)
 	)
 
 	if result != C.VK_SUCCESS {
-		return PrivateDataSlot(nil), Result(result)
+		return PrivateDataSlot(nil), NewVulkanError(Result(result), "CreatePrivateDataSlot", "failed to create private data slot")
 	}
 
+	trackResource("PrivateDataSlot", unsafe.Pointer(cPrivateDataSlot))
 	return PrivateDataSlot(cPrivateDataSlot), nil
 }
 
@@ -474,6 +536,7 @@ func DestroyPrivateDataSlot(device Device, privateDataSlot PrivateDataSlot) {
 	if device == nil || privateDataSlot == nil {
 		return
 	}
+	untrackResource("PrivateDataSlot", unsafe.Pointer(privateDataSlot))
 	C.vkDestroyPrivateDataSlot(
 		C.VkDevice(device),
 		C.VkPrivateDataSlot(privateDataSlot),
@@ -483,6 +546,15 @@ func DestroyPrivateDataSlot(device Device, privateDataSlot PrivateDataSlot) {
 
 // SetPrivateData associates data with a Vulkan object
 func SetPrivateData(device Device, objectType ObjectType, objectHandle uint64, privateDataSlot PrivateDataSlot, data uint64) error {
+	if device == nil {
+		return NewValidationError("device", "cannot be nil")
+	}
+	if objectHandle == 0 {
+		return NewValidationError("objectHandle", "cannot be zero")
+	}
+	if privateDataSlot == nil {
+		return NewValidationError("privateDataSlot", "cannot be nil")
+	}
 	result := C.vkSetPrivateData(
 		C.VkDevice(device),
 		C.VkObjectType(objectType),
@@ -492,7 +564,7 @@ func SetPrivateData(device Device, objectType ObjectType, objectHandle uint64, p
 	)
 
 	if result != C.VK_SUCCESS {
-		return Result(result)
+		return NewVulkanError(Result(result), "SetPrivateData", "failed to set private data")
 	}
 
 	return nil
@@ -500,6 +572,9 @@ func SetPrivateData(device Device, objectType ObjectType, objectHandle uint64, p
 
 // GetPrivateData retrieves data associated with a Vulkan object
 func GetPrivateData(device Device, objectType ObjectType, objectHandle uint64, privateDataSlot PrivateDataSlot) uint64 {
+	if device == nil || objectHandle == 0 || privateDataSlot == nil {
+		return 0
+	}
 	var data C.uint64_t
 	C.vkGetPrivateData(
 		C.VkDevice(device),
@@ -541,23 +616,21 @@ type PipelineCreationFeedbackCreateInfo struct {
 // Maintenance4 (VK_KHR_maintenance4 promoted to core)
 // ============================================================================
 
-// GetDeviceBufferMemoryRequirements gets buffer memory requirements without creating a buffer (Vulkan 1.3)
+// GetDeviceBufferMemoryRequirements gets buffer memory requirements without creating a buffer (Vulkan 1.3).
+// It returns zero requirements if the create info is invalid.
 func GetDeviceBufferMemoryRequirements(device Device, bufferCreateInfo *BufferCreateInfo) MemoryRequirements {
-	cBufferCreateInfo := C.VkBufferCreateInfo{
-		sType:                 C.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		pNext:                 nil,
-		flags:                 C.VkBufferCreateFlags(bufferCreateInfo.Flags),
-		size:                  C.VkDeviceSize(bufferCreateInfo.Size),
-		usage:                 C.VkBufferUsageFlags(bufferCreateInfo.Usage),
-		sharingMode:           C.VkSharingMode(bufferCreateInfo.SharingMode),
-		queueFamilyIndexCount: 0,
-		pQueueFamilyIndices:   nil,
+	if device == nil || bufferCreateInfo == nil {
+		return MemoryRequirements{}
 	}
 
 	// cBufferCreateInfo must be pinned because its address is stored inside
 	// cDeviceBufferMemoryRequirements, which is Go memory passed to C.
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
+	cBufferCreateInfo, err := buildCBufferCreateInfo(bufferCreateInfo, &pinner)
+	if err != nil {
+		return MemoryRequirements{}
+	}
 	pinner.Pin(&cBufferCreateInfo)
 
 	cDeviceBufferMemoryRequirements := C.VkDeviceBufferMemoryRequirements{
@@ -583,34 +656,21 @@ func GetDeviceBufferMemoryRequirements(device Device, bufferCreateInfo *BufferCr
 	}
 }
 
-// GetDeviceImageMemoryRequirements gets image memory requirements without creating an image (Vulkan 1.3)
+// GetDeviceImageMemoryRequirements gets image memory requirements without creating an image (Vulkan 1.3).
+// It returns zero requirements if the create info is invalid.
 func GetDeviceImageMemoryRequirements(device Device, imageCreateInfo *ImageCreateInfo) MemoryRequirements {
-	cImageCreateInfo := C.VkImageCreateInfo{
-		sType:                 C.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		pNext:                 nil,
-		flags:                 C.VkImageCreateFlags(imageCreateInfo.Flags),
-		imageType:             C.VkImageType(imageCreateInfo.ImageType),
-		format:                C.VkFormat(imageCreateInfo.Format),
-		mipLevels:             C.uint32_t(imageCreateInfo.MipLevels),
-		arrayLayers:           C.uint32_t(imageCreateInfo.ArrayLayers),
-		samples:               C.VkSampleCountFlagBits(imageCreateInfo.Samples),
-		tiling:                C.VkImageTiling(imageCreateInfo.Tiling),
-		usage:                 C.VkImageUsageFlags(imageCreateInfo.Usage),
-		sharingMode:           C.VkSharingMode(imageCreateInfo.SharingMode),
-		queueFamilyIndexCount: 0,
-		pQueueFamilyIndices:   nil,
-		initialLayout:         C.VkImageLayout(imageCreateInfo.InitialLayout),
+	if device == nil || imageCreateInfo == nil {
+		return MemoryRequirements{}
 	}
-
-	// Set extent
-	cImageCreateInfo.extent.width = C.uint32_t(imageCreateInfo.Extent.Width)
-	cImageCreateInfo.extent.height = C.uint32_t(imageCreateInfo.Extent.Height)
-	cImageCreateInfo.extent.depth = C.uint32_t(imageCreateInfo.Extent.Depth)
 
 	// cImageCreateInfo must be pinned because its address is stored inside
 	// cDeviceImageMemoryRequirements, which is Go memory passed to C.
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
+	cImageCreateInfo, err := buildCImageCreateInfo(imageCreateInfo, &pinner)
+	if err != nil {
+		return MemoryRequirements{}
+	}
 	pinner.Pin(&cImageCreateInfo)
 
 	cDeviceImageMemoryRequirements := C.VkDeviceImageMemoryRequirements{

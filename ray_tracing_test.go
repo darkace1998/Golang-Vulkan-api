@@ -28,4 +28,17 @@ func TestCreateRayTracingPipelinesKHR_Validation(t *testing.T) {
 			t.Errorf("expected ValidationError for createInfos, got %v", err)
 		}
 	})
+
+	for name, info := range map[string]RayTracingPipelineCreateInfoKHR{
+		"library without interface": {Flags: PipelineCreateLibraryBitKHR},
+		"linking without interface": {LibraryInfo: &PipelineLibraryCreateInfoKHR{Libraries: []Pipeline{nil}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := CreateRayTracingPipelinesKHR(fakeDevice(), nil, []RayTracingPipelineCreateInfoKHR{info})
+			var valErr *ValidationError
+			if !errors.As(err, &valErr) || valErr.Field != "createInfos[0].LibraryInterface" {
+				t.Errorf("expected ValidationError for the library interface, got %v", err)
+			}
+		})
+	}
 }

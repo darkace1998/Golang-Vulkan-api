@@ -7,11 +7,15 @@ package vulkan
 import "C"
 
 import (
+	"fmt"
 	"runtime"
 	"unsafe"
 )
 
-// ShaderModuleCreateInfo contains shader module creation information
+// ShaderModuleCreateInfo contains shader module creation information.
+//
+// CodeSize is in bytes. It must be a multiple of 4 and no larger than Code;
+// leave it zero to use all of Code.
 type ShaderModuleCreateInfo struct {
 	CodeSize uint32
 	Code     []uint32
@@ -38,6 +42,12 @@ const (
 	ShaderStageAll                       ShaderStageFlags = C.VK_SHADER_STAGE_ALL
 	ShaderStageMeshBitEXT                ShaderStageFlags = C.VK_SHADER_STAGE_MESH_BIT_EXT
 	ShaderStageTaskBitEXT                ShaderStageFlags = C.VK_SHADER_STAGE_TASK_BIT_EXT
+	ShaderStageRaygenBitKHR              ShaderStageFlags = C.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+	ShaderStageAnyHitBitKHR              ShaderStageFlags = C.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+	ShaderStageClosestHitBitKHR          ShaderStageFlags = C.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+	ShaderStageMissBitKHR                ShaderStageFlags = C.VK_SHADER_STAGE_MISS_BIT_KHR
+	ShaderStageIntersectionBitKHR        ShaderStageFlags = C.VK_SHADER_STAGE_INTERSECTION_BIT_KHR
+	ShaderStageCallableBitKHR            ShaderStageFlags = C.VK_SHADER_STAGE_CALLABLE_BIT_KHR
 )
 
 // PipelineLayoutCreateInfo contains pipeline layout creation information
@@ -105,6 +115,8 @@ type PipelineBindPoint int32
 const (
 	PipelineBindPointGraphics PipelineBindPoint = C.VK_PIPELINE_BIND_POINT_GRAPHICS
 	PipelineBindPointCompute  PipelineBindPoint = C.VK_PIPELINE_BIND_POINT_COMPUTE
+
+	PipelineBindPointRayTracingKHR PipelineBindPoint = C.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
 )
 
 // AttachmentReference references an attachment
@@ -145,6 +157,10 @@ const (
 	AccessHostWriteBit                   AccessFlags = C.VK_ACCESS_HOST_WRITE_BIT
 	AccessMemoryReadBit                  AccessFlags = C.VK_ACCESS_MEMORY_READ_BIT
 	AccessMemoryWriteBit                 AccessFlags = C.VK_ACCESS_MEMORY_WRITE_BIT
+
+	// Accesses of VK_KHR_acceleration_structure
+	AccessAccelerationStructureReadBitKHR  AccessFlags = C.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+	AccessAccelerationStructureWriteBitKHR AccessFlags = C.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
 )
 
 // CreateShaderModule creates a shader module
@@ -156,6 +172,21 @@ func CreateShaderModule(device Device, createInfo *ShaderModuleCreateInfo) (Shad
 		return nil, NewValidationError("createInfo", "cannot be nil")
 	}
 
+	if len(createInfo.Code) == 0 {
+		return nil, NewValidationError("createInfo.Code", "cannot be empty")
+	}
+	codeSize := uint64(createInfo.CodeSize)
+	maxCodeSize := uint64(len(createInfo.Code)) * uint64(unsafe.Sizeof(createInfo.Code[0]))
+	if codeSize == 0 {
+		codeSize = maxCodeSize
+	}
+	if codeSize%4 != 0 {
+		return nil, NewValidationError("createInfo.CodeSize", "must be a multiple of 4")
+	}
+	if codeSize > maxCodeSize {
+		return nil, NewValidationError("createInfo.CodeSize", "exceeds the length of Code")
+	}
+
 	// The code array must be pinned because its address is stored inside
 	// cCreateInfo, which is Go memory passed to C (cgo pointer rules).
 	var pinner runtime.Pinner
@@ -165,11 +196,9 @@ func CreateShaderModule(device Device, createInfo *ShaderModuleCreateInfo) (Shad
 	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
 	cCreateInfo.pNext = nil
 	cCreateInfo.flags = 0
-	cCreateInfo.codeSize = C.size_t(createInfo.CodeSize)
-	if len(createInfo.Code) > 0 {
-		pinner.Pin(&createInfo.Code[0])
-		cCreateInfo.pCode = (*C.uint32_t)(unsafe.Pointer(&createInfo.Code[0]))
-	}
+	cCreateInfo.codeSize = C.size_t(codeSize)
+	pinner.Pin(&createInfo.Code[0])
+	cCreateInfo.pCode = (*C.uint32_t)(unsafe.Pointer(&createInfo.Code[0]))
 
 	var shaderModule C.VkShaderModule
 	result := Result(C.vkCreateShaderModule(C.VkDevice(device), &cCreateInfo, nil, &shaderModule))
@@ -186,8 +215,8 @@ func DestroyShaderModule(device Device, shaderModule ShaderModule) {
 	if device == nil || shaderModule == nil {
 		return
 	}
-	C.vkDestroyShaderModule(C.VkDevice(device), C.VkShaderModule(shaderModule), nil)
 	untrackResource("ShaderModule", unsafe.Pointer(shaderModule))
+	C.vkDestroyShaderModule(C.VkDevice(device), C.VkShaderModule(shaderModule), nil)
 }
 
 // CreatePipelineLayout creates a pipeline layout
@@ -250,8 +279,8 @@ func DestroyPipelineLayout(device Device, pipelineLayout PipelineLayout) {
 	if device == nil || pipelineLayout == nil {
 		return
 	}
-	C.vkDestroyPipelineLayout(C.VkDevice(device), C.VkPipelineLayout(pipelineLayout), nil)
 	untrackResource("PipelineLayout", unsafe.Pointer(pipelineLayout))
+	C.vkDestroyPipelineLayout(C.VkDevice(device), C.VkPipelineLayout(pipelineLayout), nil)
 }
 
 // CreateRenderPass creates a render pass
@@ -410,8 +439,8 @@ func DestroyRenderPass(device Device, renderPass RenderPass) {
 	if device == nil || renderPass == nil {
 		return
 	}
-	C.vkDestroyRenderPass(C.VkDevice(device), C.VkRenderPass(renderPass), nil)
 	untrackResource("RenderPass", unsafe.Pointer(renderPass))
+	C.vkDestroyRenderPass(C.VkDevice(device), C.VkRenderPass(renderPass), nil)
 }
 
 // GetRenderAreaGranularity returns the render area granularity for a render pass
@@ -514,8 +543,8 @@ func DestroyPipeline(device Device, pipeline Pipeline) {
 	if device == nil || pipeline == nil {
 		return
 	}
-	C.vkDestroyPipeline(C.VkDevice(device), C.VkPipeline(pipeline), nil)
 	untrackResource("Pipeline", unsafe.Pointer(pipeline))
+	C.vkDestroyPipeline(C.VkDevice(device), C.VkPipeline(pipeline), nil)
 }
 
 // ============================================================================
@@ -749,6 +778,20 @@ type PipelineDynamicStateCreateInfo struct {
 	DynamicStates []DynamicState
 }
 
+// contains reports whether the given state is dynamic. It is safe to call on
+// a nil receiver.
+func (info *PipelineDynamicStateCreateInfo) contains(state DynamicState) bool {
+	if info == nil {
+		return false
+	}
+	for _, s := range info.DynamicStates {
+		if s == state {
+			return true
+		}
+	}
+	return false
+}
+
 // GraphicsPipelineCreateInfo contains graphics pipeline creation information
 type GraphicsPipelineCreateInfo struct {
 	Stages             []PipelineShaderStageCreateInfo
@@ -766,6 +809,23 @@ type GraphicsPipelineCreateInfo struct {
 	Subpass            uint32
 	BasePipelineHandle Pipeline
 	BasePipelineIndex  int32
+
+	// Flags are the pipeline creation flags. BasePipelineHandle and
+	// BasePipelineIndex only take effect with PipelineCreateDerivativeBit.
+	Flags PipelineCreateFlags
+
+	// RenderingInfo describes the attachments for use with dynamic rendering
+	// (CmdBeginRendering). It is required when RenderPass is nil.
+	RenderingInfo *PipelineRenderingCreateInfo
+}
+
+// PipelineRenderingCreateInfo describes the attachment formats a pipeline
+// renders to when it is used with dynamic rendering (Vulkan 1.3).
+type PipelineRenderingCreateInfo struct {
+	ViewMask                uint32
+	ColorAttachmentFormats  []Format
+	DepthAttachmentFormat   Format
+	StencilAttachmentFormat Format
 }
 
 // graphicsPipelineBuilder holds state needed for building graphics pipelines.
@@ -844,18 +904,21 @@ func (b *graphicsPipelineBuilder) setupVertexInputState(cState *C.VkPipelineVert
 }
 
 // setupViewportState configures viewport state for a pipeline
-func (b *graphicsPipelineBuilder) setupViewportState(cState *C.VkPipelineViewportStateCreateInfo, info *PipelineViewportStateCreateInfo) {
+//
+// When no viewports or scissors are given the count defaults to 1, which is
+// what plain dynamic viewport/scissor state needs. With the "with count"
+// dynamic states the count itself is dynamic and must be zero here.
+func (b *graphicsPipelineBuilder) setupViewportState(cState *C.VkPipelineViewportStateCreateInfo, info *PipelineViewportStateCreateInfo, dynamicState *PipelineDynamicStateCreateInfo) {
 	cState.sType = C.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO
 	cState.pNext = nil
 	cState.flags = 0
 	if info == nil {
-		cState.viewportCount = 1
-		cState.pViewports = nil
-		cState.scissorCount = 1
-		cState.pScissors = nil
-		return
+		info = &PipelineViewportStateCreateInfo{}
 	}
-	if len(info.Viewports) > 0 {
+	if dynamicState.contains(DynamicStateViewportWithCount) {
+		cState.viewportCount = 0
+		cState.pViewports = nil
+	} else if len(info.Viewports) > 0 {
 		cViewports := make([]C.VkViewport, len(info.Viewports))
 		for j, vp := range info.Viewports {
 			cViewports[j].x = C.float(vp.X)
@@ -873,7 +936,10 @@ func (b *graphicsPipelineBuilder) setupViewportState(cState *C.VkPipelineViewpor
 		cState.viewportCount = 1
 		cState.pViewports = nil
 	}
-	if len(info.Scissors) > 0 {
+	if dynamicState.contains(DynamicStateScissorWithCount) {
+		cState.scissorCount = 0
+		cState.pScissors = nil
+	} else if len(info.Scissors) > 0 {
 		cScissors := make([]C.VkRect2D, len(info.Scissors))
 		for j, sc := range info.Scissors {
 			cScissors[j].offset.x = C.int32_t(sc.Offset.X)
@@ -928,7 +994,16 @@ func (b *graphicsPipelineBuilder) setupMultisampleState(cState *C.VkPipelineMult
 		cState.sampleShadingEnable = boolToVkBool32(info.SampleShadingEnable)
 		cState.minSampleShading = C.float(info.MinSampleShading)
 		if len(info.SampleMask) > 0 {
-			cSampleMask := make([]C.VkSampleMask, len(info.SampleMask))
+			// Vulkan reads ceil(rasterizationSamples / 32) words, so pad a
+			// short mask with "all samples enabled" words.
+			maskWords := (int(info.RasterizationSamples) + 31) / 32
+			if maskWords < len(info.SampleMask) {
+				maskWords = len(info.SampleMask)
+			}
+			cSampleMask := make([]C.VkSampleMask, maskWords)
+			for j := range cSampleMask {
+				cSampleMask[j] = 0xFFFFFFFF
+			}
 			for j, mask := range info.SampleMask {
 				cSampleMask[j] = C.VkSampleMask(mask)
 			}
@@ -981,7 +1056,7 @@ func setupDepthStencilState(cState *C.VkPipelineDepthStencilStateCreateInfo, inf
 }
 
 // setupColorBlendState configures color blend state for a pipeline
-func (b *graphicsPipelineBuilder) setupColorBlendState(cState *C.VkPipelineColorBlendStateCreateInfo, info *PipelineColorBlendStateCreateInfo) {
+func (b *graphicsPipelineBuilder) setupColorBlendState(cState *C.VkPipelineColorBlendStateCreateInfo, info *PipelineColorBlendStateCreateInfo, rendering *PipelineRenderingCreateInfo) {
 	cState.sType = C.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
 	cState.pNext = nil
 	cState.flags = 0
@@ -1011,12 +1086,23 @@ func (b *graphicsPipelineBuilder) setupColorBlendState(cState *C.VkPipelineColor
 	} else {
 		cState.logicOpEnable = C.VK_FALSE
 		cState.logicOp = C.VK_LOGIC_OP_COPY
-		defaultAttachment := make([]C.VkPipelineColorBlendAttachmentState, 1)
-		defaultAttachment[0].blendEnable = C.VK_FALSE
-		defaultAttachment[0].colorWriteMask = C.VkColorComponentFlags(ColorComponentAll)
+		// One attachment is assumed for render passes; with dynamic rendering
+		// the actual number of color attachments is known.
+		attachmentCount := 1
+		if rendering != nil {
+			attachmentCount = len(rendering.ColorAttachmentFormats)
+		}
+		if attachmentCount == 0 {
+			return
+		}
+		defaultAttachment := make([]C.VkPipelineColorBlendAttachmentState, attachmentCount)
+		for j := range defaultAttachment {
+			defaultAttachment[j].blendEnable = C.VK_FALSE
+			defaultAttachment[j].colorWriteMask = C.VkColorComponentFlags(ColorComponentAll)
+		}
 		b.cBlendAttachmentArrays = append(b.cBlendAttachmentArrays, defaultAttachment)
 		b.pinner.Pin(&defaultAttachment[0])
-		cState.attachmentCount = 1
+		cState.attachmentCount = C.uint32_t(len(defaultAttachment))
 		cState.pAttachments = &b.cBlendAttachmentArrays[len(b.cBlendAttachmentArrays)-1][0]
 	}
 }
@@ -1040,6 +1126,30 @@ func (b *graphicsPipelineBuilder) setupDynamicState(cState *C.VkPipelineDynamicS
 	return true
 }
 
+// setupRenderingInfo chains the dynamic rendering attachment formats into the
+// pipeline create info.
+func (b *graphicsPipelineBuilder) setupRenderingInfo(cInfo *C.VkGraphicsPipelineCreateInfo, info *PipelineRenderingCreateInfo) {
+	if info == nil {
+		return
+	}
+	cRendering := new(C.VkPipelineRenderingCreateInfo)
+	cRendering.sType = C.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO
+	cRendering.viewMask = C.uint32_t(info.ViewMask)
+	cRendering.depthAttachmentFormat = C.VkFormat(info.DepthAttachmentFormat)
+	cRendering.stencilAttachmentFormat = C.VkFormat(info.StencilAttachmentFormat)
+	if len(info.ColorAttachmentFormats) > 0 {
+		cFormats := make([]C.VkFormat, len(info.ColorAttachmentFormats))
+		for i, format := range info.ColorAttachmentFormats {
+			cFormats[i] = C.VkFormat(format)
+		}
+		b.pinner.Pin(&cFormats[0])
+		cRendering.colorAttachmentCount = C.uint32_t(len(cFormats))
+		cRendering.pColorAttachmentFormats = &cFormats[0]
+	}
+	b.pinner.Pin(cRendering)
+	cInfo.pNext = unsafe.Pointer(cRendering)
+}
+
 // freeNames frees all C strings allocated by the builder
 func (b *graphicsPipelineBuilder) freeNames() {
 	for _, cName := range b.cNames {
@@ -1056,6 +1166,12 @@ func CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createI
 	}
 	if len(createInfos) == 0 {
 		return nil, nil
+	}
+
+	for i := range createInfos {
+		if createInfos[i].RenderPass != nil && createInfos[i].RenderingInfo != nil {
+			return nil, NewValidationError(fmt.Sprintf("createInfos[%d].RenderingInfo", i), "cannot be combined with RenderPass")
+		}
 	}
 
 	builder := &graphicsPipelineBuilder{}
@@ -1091,7 +1207,8 @@ func CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createI
 	for i, info := range createInfos {
 		cCreateInfos[i].sType = C.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
 		cCreateInfos[i].pNext = nil
-		cCreateInfos[i].flags = 0
+		cCreateInfos[i].flags = C.VkPipelineCreateFlags(info.Flags)
+		builder.setupRenderingInfo(&cCreateInfos[i], info.RenderingInfo)
 
 		// Shader stages
 		builder.setupShaderStages(&cCreateInfos[i], info.Stages)
@@ -1111,7 +1228,7 @@ func CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createI
 		}
 
 		// Viewport state
-		builder.setupViewportState(&cViewportStates[i], info.ViewportState)
+		builder.setupViewportState(&cViewportStates[i], info.ViewportState, info.DynamicState)
 		cCreateInfos[i].pViewportState = &cViewportStates[i]
 
 		// Rasterization state
@@ -1128,7 +1245,7 @@ func CreateGraphicsPipelines(device Device, pipelineCache PipelineCache, createI
 		}
 
 		// Color blend state
-		builder.setupColorBlendState(&cColorBlendStates[i], info.ColorBlendState)
+		builder.setupColorBlendState(&cColorBlendStates[i], info.ColorBlendState, info.RenderingInfo)
 		cCreateInfos[i].pColorBlendState = &cColorBlendStates[i]
 
 		// Dynamic state (optional)
@@ -1276,16 +1393,34 @@ func CreateFramebuffer(device Device, createInfo *FramebufferCreateInfo) (Frameb
 // DestroyFramebuffer destroys a framebuffer
 func DestroyFramebuffer(device Device, framebuffer Framebuffer) {
 	if device != nil && framebuffer != nil {
-		C.vkDestroyFramebuffer(C.VkDevice(device), C.VkFramebuffer(framebuffer), nil)
 		untrackResource("Framebuffer", unsafe.Pointer(framebuffer))
+		C.vkDestroyFramebuffer(C.VkDevice(device), C.VkFramebuffer(framebuffer), nil)
 	}
 }
 
 // Additional utility functions for common operations
 
-// GetAPIVersion returns the supported Vulkan API version
+// EnumerateInstanceVersion returns the highest Vulkan version supported at
+// instance level by the installed loader. An individual physical device may
+// support a different version, see PhysicalDeviceProperties.APIVersion.
+func EnumerateInstanceVersion() (Version, error) {
+	var version C.uint32_t
+	result := Result(C.vkEnumerateInstanceVersion(&version))
+	if result != Success {
+		return 0, NewVulkanError(result, "vkEnumerateInstanceVersion", "")
+	}
+	return Version(version), nil
+}
+
+// GetAPIVersion returns the highest instance-level Vulkan version supported by
+// the installed loader, or Version10 if it cannot be determined. Use
+// EnumerateInstanceVersion to observe the error.
 func GetAPIVersion() Version {
-	return Version13 // This system supports up to Vulkan 1.3
+	version, err := EnumerateInstanceVersion()
+	if err != nil {
+		return Version10
+	}
+	return version
 }
 
 // IsExtensionSupported checks if an extension is supported

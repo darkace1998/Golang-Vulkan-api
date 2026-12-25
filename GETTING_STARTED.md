@@ -228,7 +228,9 @@ Now we record a command into our command buffer and submit it! Here we're settin
 	}
 
 	// Wait for the GPU to finish execution
-	vulkan.WaitForFences(device, []vulkan.Fence{fence}, true, ^uint64(0))
+	if _, err := vulkan.WaitForFences(device, []vulkan.Fence{fence}, true, ^uint64(0)); err != nil {
+		log.Fatalf("Failed to wait for the fence: %v", err)
+	}
 
 	log.Println("Compute dispatch completed successfully!")
 ```

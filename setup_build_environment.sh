@@ -17,8 +17,10 @@ if [[ "$OS_TYPE" == "Linux" ]]; then
     echo "Installing dependencies for Linux..."
     sudo apt-get update
     sudo apt-get install -y \
-        vulkan-headers \
         libvulkan-dev \
+        libx11-dev \
+        libwayland-dev \
+        mesa-vulkan-drivers \
         vulkan-tools \
         pkg-config \
         build-essential
@@ -32,7 +34,7 @@ if [[ "$OS_TYPE" == "Linux" ]]; then
 elif [[ "$OS_TYPE" == "Darwin" ]]; then
     echo ""
     echo "Installing dependencies for macOS..."
-    brew install vulkan-headers
+    brew install vulkan-headers vulkan-loader molten-vk pkg-config
     
     echo ""
     echo "Verifying Vulkan installation..."
@@ -57,6 +59,7 @@ echo "========================================="
 echo ""
 echo "To build the project:"
 echo "  go build ./..."
+echo "  go build -tags vk_headless ./...   # without X11/Wayland support"
 echo ""
 echo "To run tests:"
 echo "  go test ./..."

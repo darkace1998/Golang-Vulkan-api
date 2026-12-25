@@ -23,6 +23,9 @@ func CreateMetalSurfaceEXT(instance Instance, createInfo *MetalSurfaceCreateInfo
 	if createInfo == nil {
 		return nil, NewValidationError("createInfo", "cannot be nil")
 	}
+	if createInfo.Layer == nil {
+		return nil, NewValidationError("createInfo.Layer", "cannot be nil")
+	}
 
 	var cCreateInfo C.VkMetalSurfaceCreateInfoEXT
 	cCreateInfo.sType = C.VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT
@@ -35,5 +38,6 @@ func CreateMetalSurfaceEXT(instance Instance, createInfo *MetalSurfaceCreateInfo
 	if result != Success {
 		return nil, NewVulkanError(result, "CreateMetalSurfaceEXT", "failed to create Metal surface")
 	}
+	trackResource("Surface", unsafe.Pointer(surface))
 	return Surface(surface), nil
 }

@@ -18,7 +18,7 @@ func main() {
 		ApplicationVersion: vulkan.MakeVersion(1, 0, 0),
 		EngineName:         "No Engine",
 		EngineVersion:      vulkan.MakeVersion(1, 0, 0),
-		APIVersion:         vulkan.Version10,
+		APIVersion:         vulkan.Version13,
 	}
 
 	instanceInfo := &vulkan.InstanceCreateInfo{

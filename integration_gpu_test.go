@@ -69,6 +69,9 @@ type integrationDevice struct {
 	device         Device
 	queue          Queue
 	memProps       PhysicalDeviceMemoryProperties
+
+	// queueFamily is the family of queue.
+	queueFamily uint32
 }
 
 // setupIntegrationDevice creates an instance, device, and queue, registering
@@ -155,7 +158,7 @@ func (env *integrationDevice) createHostBuffer(t *testing.T, size DeviceSize, us
 func (env *integrationDevice) recordAndSubmit(t *testing.T, record func(cb CommandBuffer)) {
 	t.Helper()
 
-	commandPool, err := CreateCommandPool(env.device, &CommandPoolCreateInfo{QueueFamilyIndex: 0})
+	commandPool, err := CreateCommandPool(env.device, &CommandPoolCreateInfo{QueueFamilyIndex: env.queueFamily})
 	if err != nil {
 		t.Fatalf("CreateCommandPool failed: %v", err)
 	}

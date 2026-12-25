@@ -12,6 +12,17 @@ static PFN_vkCmdTraceRaysKHR load_vkCmdTraceRaysKHR(VkDevice device) {
     return (PFN_vkCmdTraceRaysKHR)vkGetDeviceProcAddr(device, "vkCmdTraceRaysKHR");
 }
 
+static PFN_vkGetRayTracingShaderGroupHandlesKHR load_vkGetRayTracingShaderGroupHandlesKHR(VkDevice device) {
+    return (PFN_vkGetRayTracingShaderGroupHandlesKHR)vkGetDeviceProcAddr(device, "vkGetRayTracingShaderGroupHandlesKHR");
+}
+
+static VkResult call_vkGetRayTracingShaderGroupHandlesKHR(PFN_vkGetRayTracingShaderGroupHandlesKHR pfn, VkDevice device, VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void* pData) {
+    if (pfn == NULL) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return pfn(device, pipeline, firstGroup, groupCount, dataSize, pData);
+}
+
 static VkResult call_vkCreateRayTracingPipelinesKHR(PFN_vkCreateRayTracingPipelinesKHR pfn, VkDevice device, VkDeferredOperationKHR deferredOperation, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
     if (pfn != NULL) {
         return pfn(device, deferredOperation, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
@@ -25,6 +36,7 @@ static void call_vkCmdTraceRaysKHR(PFN_vkCmdTraceRaysKHR pfn, VkCommandBuffer co
 */
 import "C"
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -37,6 +49,7 @@ import (
 type RayTracingFunctions struct {
 	device          Device
 	createPipelines C.PFN_vkCreateRayTracingPipelinesKHR
+	groupHandles    C.PFN_vkGetRayTracingShaderGroupHandlesKHR
 	traceRays       C.PFN_vkCmdTraceRaysKHR
 }
 
@@ -71,6 +84,7 @@ func LoadRayTracingPipelineFunctions(device Device) (*RayTracingFunctions, error
 	f = &RayTracingFunctions{
 		device:          device,
 		createPipelines: C.load_vkCreateRayTracingPipelinesKHR(C.VkDevice(device)),
+		groupHandles:    C.load_vkGetRayTracingShaderGroupHandlesKHR(C.VkDevice(device)),
 		traceRays:       C.load_vkCmdTraceRaysKHR(C.VkDevice(device)),
 	}
 	if f.createPipelines == nil {
@@ -153,9 +167,20 @@ const (
 	PipelineCreateDisableOptimizationBit PipelineCreateFlags = C.VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT
 	PipelineCreateAllowDerivativesBit    PipelineCreateFlags = C.VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT
 	PipelineCreateDerivativeBit          PipelineCreateFlags = C.VK_PIPELINE_CREATE_DERIVATIVE_BIT
+
+	// PipelineCreateLibraryBitKHR creates a pipeline that can only be linked
+	// into other pipelines (VK_KHR_pipeline_library).
+	PipelineCreateLibraryBitKHR PipelineCreateFlags = C.VK_PIPELINE_CREATE_LIBRARY_BIT_KHR
 )
 
 // RayTracingPipelineCreateInfoKHR represents the VkRayTracingPipelineCreateInfoKHR structure.
+//
+// To split a pipeline, create the parts with PipelineCreateLibraryBitKHR and
+// LibraryInterface, then link them by listing them in LibraryInfo together with
+// an equal LibraryInterface. Libraries need the VK_KHR_pipeline_library
+// extension, and all parts must use compatible layouts and the same
+// MaxPipelineRayRecursionDepth. The shader groups of the linked pipeline are its
+// own Groups followed by those of each library.
 type RayTracingPipelineCreateInfoKHR struct {
 	Flags                        PipelineCreateFlags
 	Stages                       []PipelineShaderStageCreateInfo
@@ -169,11 +194,17 @@ type RayTracingPipelineCreateInfoKHR struct {
 	BasePipelineIndex            int32
 }
 
-// PipelineLibraryCreateInfoKHR represents VkPipelineLibraryCreateInfoKHR (stub)
-type PipelineLibraryCreateInfoKHR struct{}
+// PipelineLibraryCreateInfoKHR lists the pipeline libraries to link.
+type PipelineLibraryCreateInfoKHR struct {
+	Libraries []Pipeline
+}
 
-// RayTracingPipelineInterfaceCreateInfoKHR represents VkRayTracingPipelineInterfaceCreateInfoKHR (stub)
-type RayTracingPipelineInterfaceCreateInfoKHR struct{}
+// RayTracingPipelineInterfaceCreateInfoKHR holds the interface limits that
+// libraries and the pipelines linking them must agree on.
+type RayTracingPipelineInterfaceCreateInfoKHR struct {
+	MaxPipelineRayPayloadSize      uint32
+	MaxPipelineRayHitAttributeSize uint32
+}
 
 // StridedDeviceAddressRegionKHR represents the VkStridedDeviceAddressRegionKHR structure.
 type StridedDeviceAddressRegionKHR struct {
@@ -190,6 +221,16 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 	}
 	if len(createInfos) == 0 {
 		return nil, &ValidationError{Field: "createInfos", Reason: "cannot be empty"}
+	}
+
+	for i := range createInfos {
+		ci := &createInfos[i]
+		if ci.LibraryInterface != nil {
+			continue
+		}
+		if ci.Flags&PipelineCreateLibraryBitKHR != 0 || (ci.LibraryInfo != nil && len(ci.LibraryInfo.Libraries) > 0) {
+			return nil, NewValidationError(fmt.Sprintf("createInfos[%d].LibraryInterface", i), "is required for pipeline libraries")
+		}
 	}
 
 	funcs, err := rayTracingFunctionsForDevice(device)
@@ -244,6 +285,46 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 			pinner.Pin(&cGroups[0])
 			cCreateInfos[i].pGroups = &cGroups[0]
 		}
+
+		// Libraries
+		if ci.LibraryInfo != nil {
+			cLibraryInfo := new(C.VkPipelineLibraryCreateInfoKHR)
+			cLibraryInfo.sType = C.VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR
+			if n := len(ci.LibraryInfo.Libraries); n > 0 {
+				cLibraries := make([]C.VkPipeline, n)
+				for j, library := range ci.LibraryInfo.Libraries {
+					cLibraries[j] = C.VkPipeline(library)
+				}
+				pinner.Pin(&cLibraries[0])
+				cLibraryInfo.libraryCount = C.uint32_t(n)
+				cLibraryInfo.pLibraries = &cLibraries[0]
+			}
+			pinner.Pin(cLibraryInfo)
+			cCreateInfos[i].pLibraryInfo = cLibraryInfo
+		}
+		if ci.LibraryInterface != nil {
+			cInterface := new(C.VkRayTracingPipelineInterfaceCreateInfoKHR)
+			cInterface.sType = C.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR
+			cInterface.maxPipelineRayPayloadSize = C.uint32_t(ci.LibraryInterface.MaxPipelineRayPayloadSize)
+			cInterface.maxPipelineRayHitAttributeSize = C.uint32_t(ci.LibraryInterface.MaxPipelineRayHitAttributeSize)
+			pinner.Pin(cInterface)
+			cCreateInfos[i].pLibraryInterface = cInterface
+		}
+
+		// Dynamic state
+		if ci.DynamicState != nil && len(ci.DynamicState.DynamicStates) > 0 {
+			cStates := make([]C.VkDynamicState, len(ci.DynamicState.DynamicStates))
+			for j, state := range ci.DynamicState.DynamicStates {
+				cStates[j] = C.VkDynamicState(state)
+			}
+			pinner.Pin(&cStates[0])
+			cDynamicState := new(C.VkPipelineDynamicStateCreateInfo)
+			cDynamicState.sType = C.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO
+			cDynamicState.dynamicStateCount = C.uint32_t(len(cStates))
+			cDynamicState.pDynamicStates = &cStates[0]
+			pinner.Pin(cDynamicState)
+			cCreateInfos[i].pDynamicState = cDynamicState
+		}
 	}
 
 	cPipelines := make([]C.VkPipeline, len(createInfos))
@@ -267,7 +348,7 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 				C.vkDestroyPipeline(C.VkDevice(device), p, nil)
 			}
 		}
-		return nil, &VulkanError{Result: Result(result)}
+		return nil, NewVulkanError(Result(result), "vkCreateRayTracingPipelinesKHR", "")
 	}
 
 	pipelines := make([]Pipeline, len(createInfos))
@@ -277,6 +358,79 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 	}
 
 	return pipelines, nil
+}
+
+// GetRayTracingShaderGroupHandlesKHR returns the handles of groupCount shader
+// groups, starting at firstGroup, for use in a shader binding table. handleSize
+// is ShaderGroupHandleSize of
+// GetPhysicalDeviceRayTracingPipelinePropertiesKHR; the handles are tightly
+// packed, so they must be copied to records aligned to
+// ShaderGroupHandleAlignment.
+func GetRayTracingShaderGroupHandlesKHR(device Device, pipeline Pipeline, firstGroup, groupCount, handleSize uint32) ([]byte, error) {
+	if device == nil {
+		return nil, NewValidationError("device", "cannot be nil")
+	}
+	if pipeline == nil {
+		return nil, NewValidationError("pipeline", "cannot be nil")
+	}
+	if groupCount == 0 {
+		return nil, NewValidationError("groupCount", "must be greater than 0")
+	}
+	if handleSize == 0 {
+		return nil, NewValidationError("handleSize", "must be greater than 0")
+	}
+	funcs, err := rayTracingFunctionsForDevice(device)
+	if err != nil {
+		return nil, err
+	}
+
+	data := make([]byte, int(groupCount)*int(handleSize))
+	result := Result(C.call_vkGetRayTracingShaderGroupHandlesKHR(funcs.groupHandles, C.VkDevice(device), C.VkPipeline(pipeline),
+		C.uint32_t(firstGroup), C.uint32_t(groupCount), C.size_t(len(data)), unsafe.Pointer(&data[0])))
+	if result != Success {
+		return nil, NewVulkanError(result, "GetRayTracingShaderGroupHandlesKHR", "failed to get shader group handles")
+	}
+	return data, nil
+}
+
+// PhysicalDeviceRayTracingPipelinePropertiesKHR holds the limits of
+// VK_KHR_ray_tracing_pipeline.
+type PhysicalDeviceRayTracingPipelinePropertiesKHR struct {
+	ShaderGroupHandleSize              uint32
+	MaxRayRecursionDepth               uint32
+	MaxShaderGroupStride               uint32
+	ShaderGroupBaseAlignment           uint32
+	ShaderGroupHandleCaptureReplaySize uint32
+	MaxRayDispatchInvocationCount      uint32
+	ShaderGroupHandleAlignment         uint32
+	MaxRayHitAttributeSize             uint32
+}
+
+// GetPhysicalDeviceRayTracingPipelinePropertiesKHR returns the ray tracing
+// limits of a device that supports VK_KHR_ray_tracing_pipeline.
+func GetPhysicalDeviceRayTracingPipelinePropertiesKHR(physicalDevice PhysicalDevice) PhysicalDeviceRayTracingPipelinePropertiesKHR {
+	if physicalDevice == nil {
+		return PhysicalDeviceRayTracingPipelinePropertiesKHR{}
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	c := new(C.VkPhysicalDeviceRayTracingPipelinePropertiesKHR)
+	c.sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR
+	pinner.Pin(c)
+	var cProperties C.VkPhysicalDeviceProperties2
+	cProperties.sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+	cProperties.pNext = unsafe.Pointer(c)
+	C.vkGetPhysicalDeviceProperties2(C.VkPhysicalDevice(physicalDevice), &cProperties)
+	return PhysicalDeviceRayTracingPipelinePropertiesKHR{
+		ShaderGroupHandleSize:              uint32(c.shaderGroupHandleSize),
+		MaxRayRecursionDepth:               uint32(c.maxRayRecursionDepth),
+		MaxShaderGroupStride:               uint32(c.maxShaderGroupStride),
+		ShaderGroupBaseAlignment:           uint32(c.shaderGroupBaseAlignment),
+		ShaderGroupHandleCaptureReplaySize: uint32(c.shaderGroupHandleCaptureReplaySize),
+		MaxRayDispatchInvocationCount:      uint32(c.maxRayDispatchInvocationCount),
+		ShaderGroupHandleAlignment:         uint32(c.shaderGroupHandleAlignment),
+		MaxRayHitAttributeSize:             uint32(c.maxRayHitAttributeSize),
+	}
 }
 
 // CmdTraceRaysKHR records a trace-rays command using this device's function

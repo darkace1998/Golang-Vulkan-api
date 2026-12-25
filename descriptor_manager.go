@@ -1,10 +1,14 @@
 package vulkan
 
 import (
+	"errors"
 	"sync"
 )
 
-// DescriptorPoolManager defines the DescriptorPoolManager type
+// allocateDescriptorSetsFunc is a variable allowing tests to simulate pool
+// exhaustion, which some drivers never report.
+var allocateDescriptorSetsFunc = AllocateDescriptorSets
+
 // DescriptorPoolManager is a high-level utility that dynamically manages
 // a growing collection of Vulkan descriptor pools. It eliminates the need
 // to manually recreate pools when they run out of memory or get fragmented.
@@ -15,6 +19,7 @@ type DescriptorPoolManager struct {
 	flags          DescriptorPoolCreateFlags
 
 	currentPool DescriptorPool
+	currentSets uint64 // sets allocated from currentPool since it was grabbed
 	usedPools   []DescriptorPool
 	freePools   []DescriptorPool
 
@@ -35,7 +40,7 @@ func NewDescriptorPoolManager(device Device, maxSetsPerPool uint32, poolSizes []
 
 	return &DescriptorPoolManager{
 		device:         device,
-		poolSizes:      poolSizes,
+		poolSizes:      append([]DescriptorPoolSize(nil), poolSizes...),
 		maxSetsPerPool: maxSetsPerPool,
 		flags:          flags,
 		usedPools:      make([]DescriptorPool, 0),
@@ -73,53 +78,69 @@ func (m *DescriptorPoolManager) AllocateDescriptorSets(layouts []DescriptorSetLa
 		return nil, nil
 	}
 
-	if m.currentPool == nil {
-		pool, err := m.grabPool()
-		if err != nil {
-			return nil, err
-		}
-		m.currentPool = pool
+	if uint64(len(layouts)) > uint64(m.maxSetsPerPool) {
+		return nil, NewValidationError("layouts", "requests more sets than fit into one pool (maxSetsPerPool)")
 	}
 
-	allocInfo := &DescriptorSetAllocateInfo{
+	// Sets of a pool without the free flag never come back, so a pool that has
+	// too few sets left is known to be exhausted. Allocating from it anyway is
+	// invalid usage before Vulkan 1.1.
+	exhausted := m.flags&DescriptorPoolCreateFreeDescriptorSetBit == 0 &&
+		m.currentSets+uint64(len(layouts)) > uint64(m.maxSetsPerPool)
+	if m.currentPool == nil || exhausted {
+		if err := m.rotatePool(); err != nil {
+			return nil, err
+		}
+	}
+
+	sets, err := m.allocateFromCurrent(layouts)
+	// If we run out of memory or the pool gets fragmented, get a new pool and
+	// try again. A pool nothing was allocated from is as good as a new one: the
+	// request exceeds poolSizes and would fail there as well.
+	if isPoolExhausted(err) && m.currentSets > 0 {
+		if err := m.rotatePool(); err != nil {
+			return nil, err
+		}
+		sets, err = m.allocateFromCurrent(layouts)
+	}
+	return sets, err
+}
+
+// rotatePool retires the current pool, if any, and replaces it.
+func (m *DescriptorPoolManager) rotatePool() error {
+	if m.currentPool != nil {
+		m.usedPools = append(m.usedPools, m.currentPool)
+		// Clear currentPool immediately so a grabPool failure cannot leave
+		// the same pool referenced both here and in usedPools (which would
+		// lead to a double vkDestroyDescriptorPool in Destroy).
+		m.currentPool = nil
+	}
+	m.currentSets = 0
+
+	pool, err := m.grabPool()
+	if err != nil {
+		return err
+	}
+	m.currentPool = pool
+	return nil
+}
+
+func (m *DescriptorPoolManager) allocateFromCurrent(layouts []DescriptorSetLayout) ([]DescriptorSet, error) {
+	sets, err := allocateDescriptorSetsFunc(m.device, &DescriptorSetAllocateInfo{
 		DescriptorPool: m.currentPool,
 		SetLayouts:     layouts,
-	}
-
-	sets, err := AllocateDescriptorSets(m.device, allocInfo)
-	// If we run out of memory or the pool gets fragmented, get a new pool and try again
+	})
 	if err != nil {
-		var isPoolError bool
-		if vulkanErr, ok := err.(*VulkanError); ok {
-			if vulkanErr.Result == ErrorOutOfPoolMemory || vulkanErr.Result == ErrorFragmentedPool {
-				isPoolError = true
-			}
-		}
-
-		if isPoolError {
-			m.usedPools = append(m.usedPools, m.currentPool)
-			// Clear currentPool immediately so a grabPool failure cannot leave
-			// the same pool referenced both here and in usedPools (which would
-			// lead to a double vkDestroyDescriptorPool in Destroy).
-			m.currentPool = nil
-
-			pool, grabErr := m.grabPool()
-			if grabErr != nil {
-				return nil, grabErr
-			}
-			m.currentPool = pool
-
-			allocInfo.DescriptorPool = m.currentPool
-			sets, err = AllocateDescriptorSets(m.device, allocInfo)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
-		}
+		return nil, err
 	}
-
+	m.currentSets += uint64(len(layouts))
 	return sets, nil
+}
+
+// isPoolExhausted reports whether an allocation failed for lack of space in
+// the descriptor pool.
+func isPoolExhausted(err error) bool {
+	return errors.Is(err, ErrorOutOfPoolMemory) || errors.Is(err, ErrorFragmentedPool)
 }
 
 // Reset resets all used pools and makes them available for reallocation
@@ -130,6 +151,7 @@ func (m *DescriptorPoolManager) Reset() error {
 	if m.currentPool != nil {
 		m.usedPools = append(m.usedPools, m.currentPool)
 		m.currentPool = nil
+		m.currentSets = 0
 	}
 
 	var lastErr error

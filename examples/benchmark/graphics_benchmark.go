@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,11 @@ type Resolution struct {
 	Name   string
 }
 
+// relativeSize returns the number of pixels relative to 1080p.
+func (r Resolution) relativeSize() float64 {
+	return float64(r.Width) * float64(r.Height) / (1920.0 * 1080.0)
+}
+
 // BenchmarkApp represents our comprehensive GPU stress testing application
 type BenchmarkApp struct {
 	instance       vulkan.Instance
@@ -51,6 +57,8 @@ type BenchmarkApp struct {
 	device         vulkan.Device
 	graphicsQueue  vulkan.Queue
 	commandPool    vulkan.CommandPool
+	workload       *gpuWorkload // nil in simulation mode
+	renderErr      error        // first error of the GPU workload; ends the test
 
 	// Test configuration
 	testMode    TestMode
@@ -87,7 +95,10 @@ type BenchmarkApp struct {
 
 	// Performance data
 	performanceLog []PerformanceData
-	mutex          sync.RWMutex
+
+	// mutex guards the state shared between the render loop and the
+	// monitoring goroutine: frame statistics, error counters, and histories.
+	mutex sync.RWMutex
 }
 
 // GPUStats holds comprehensive GPU monitoring information
@@ -113,6 +124,8 @@ type PerformanceData struct {
 	GPUTemp     uint32
 	PowerUsage  float64
 	MemoryUsage uint64
+	GPUClock    uint32 // in MHz
+	MemoryClock uint32 // in MHz
 }
 
 // TestResults holds final benchmark results
@@ -142,6 +155,9 @@ var standardResolutions = []Resolution{
 	{2560, 1080, "1080p Ultrawide"},
 	{3440, 1440, "1440p Ultrawide"},
 }
+
+// defaultBenchmarkDuration is used in benchmark mode when no duration is given
+const defaultBenchmarkDuration = time.Minute
 
 // Configuration holds parsed test configuration
 type Configuration struct {
@@ -176,16 +192,16 @@ func showDetailedHelp() {
 	fmt.Println()
 	fmt.Println("EXAMPLES:")
 	fmt.Println("  # Basic stress test at 1080p")
-	fmt.Println("  go run graphics_benchmark.go")
+	fmt.Println("  go run ./examples/benchmark")
 	fmt.Println()
 	fmt.Println("  # 4K benchmark for 5 minutes with CSV export")
-	fmt.Println("  go run graphics_benchmark.go -mode=benchmark -resolution=4K -duration=5m -csv -output=./results")
+	fmt.Println("  go run ./examples/benchmark -mode=benchmark -resolution=4K -duration=5m -csv -output=./results")
 	fmt.Println()
 	fmt.Println("  # Ultra quality stress test with artifact detection")
-	fmt.Println("  go run graphics_benchmark.go -quality=ultra -artifacts")
+	fmt.Println("  go run ./examples/benchmark -quality=ultra -artifacts")
 	fmt.Println()
 	fmt.Println("  # Custom resolution benchmark")
-	fmt.Println("  go run graphics_benchmark.go -resolution=2560x1440 -mode=benchmark -duration=2m")
+	fmt.Println("  go run ./examples/benchmark -resolution=2560x1440 -mode=benchmark -duration=2m")
 	fmt.Println()
 	fmt.Println("MONITORING:")
 	fmt.Println("  The application monitors GPU temperature, clock speeds, power consumption,")
@@ -199,12 +215,22 @@ func parseConfiguration(testModeStr, qualityStr, resolutionStr string, duration 
 		TargetFPS: targetFPS,
 	}
 
+	if targetFPS <= 0 {
+		return nil, fmt.Errorf("invalid target FPS: %d (must be positive)", targetFPS)
+	}
+	if duration < 0 {
+		return nil, fmt.Errorf("invalid duration: %v (must not be negative)", duration)
+	}
+
 	// Parse test mode
 	switch strings.ToLower(testModeStr) {
 	case "stress":
 		config.TestMode = StressTest
 	case "benchmark":
 		config.TestMode = Benchmark
+		if config.Duration == 0 {
+			config.Duration = defaultBenchmarkDuration // a score needs a fixed duration
+		}
 	default:
 		return nil, fmt.Errorf("invalid test mode: %s (use 'stress' or 'benchmark')", testModeStr)
 	}
@@ -232,6 +258,8 @@ func parseConfiguration(testModeStr, qualityStr, resolutionStr string, duration 
 	return config, nil
 }
 
+// parseResolution parses a preset name or WIDTHxHEIGHT. The result is the zero
+// Resolution if the string is invalid.
 func parseResolution(resStr string) Resolution {
 	// Check for standard resolutions first
 	for _, res := range standardResolutions {
@@ -256,8 +284,7 @@ func parseResolution(resStr string) Resolution {
 		}
 	}
 
-	// Default to 1080p if parsing fails
-	return Resolution{1920, 1080, "1080p"}
+	return Resolution{}
 }
 
 func (app *BenchmarkApp) displayConfiguration(verbose bool) {
@@ -311,12 +338,12 @@ func (app *BenchmarkApp) getQualityString() string {
 func main() {
 	// Enhanced command line flags
 	var (
-		duration        = flag.Duration("duration", 0, "Test duration (0 for infinite stress test)")
+		duration        = flag.Duration("duration", 0, "Test duration (0 for an infinite stress test or a 1 minute benchmark)")
 		targetFPS       = flag.Int("fps", 60, "Target FPS for the test")
 		testModeStr     = flag.String("mode", "stress", "Test mode: 'stress' or 'benchmark'")
 		qualityStr      = flag.String("quality", "high", "Graphics quality: 'low', 'medium', 'high', 'ultra'")
 		resolutionStr   = flag.String("resolution", "1080p", "Resolution: '720p', '1080p', '1440p', '4K', or 'WIDTHxHEIGHT'")
-		outputDir       = flag.String("output", "", "Output directory for logs and reports")
+		outputDir       = flag.String("output", "", "Output directory for the CSV export (default: current directory)")
 		csvExport       = flag.Bool("csv", false, "Export performance data to CSV")
 		artifactScan    = flag.Bool("artifacts", false, "Enable artifact detection mode")
 		showHelp        = flag.Bool("help", false, "Show detailed help information")
@@ -378,9 +405,14 @@ func main() {
 
 	// Initialize Vulkan unless in simulation mode
 	if !*simMode {
-		if err := app.initVulkan(); err != nil {
+		err := app.initVulkan()
+		if err == nil {
+			err = app.initWorkload()
+		}
+		if err != nil {
 			log.Printf("Failed to initialize Vulkan: %v", err)
 			log.Println("Falling back to simulation mode...")
+			app.cleanup() // release what was created before the failure
 			*simMode = true
 		} else {
 			defer app.cleanup()
@@ -389,10 +421,10 @@ func main() {
 
 	if *simMode {
 		fmt.Println("🔧 Running in SIMULATION mode (Vulkan disabled)")
-		app.runSimulation()
+		app.runTest()
 	} else {
 		fmt.Println("🚀 Running HARDWARE-ACCELERATED stress test")
-		app.runStressTest()
+		app.runTest()
 	}
 
 	// Generate final report
@@ -400,8 +432,16 @@ func main() {
 	app.displayResults(results)
 
 	// Export data if requested
-	if *csvExport && *outputDir != "" {
-		app.exportToCSV(*outputDir)
+	if *csvExport {
+		dir := *outputDir
+		if dir == "" {
+			dir = "."
+		}
+		app.exportToCSV(dir)
+	}
+
+	if app.renderErr != nil {
+		log.Printf("The test was aborted by a GPU error: %v", app.renderErr)
 	}
 }
 
@@ -453,6 +493,17 @@ func (app *BenchmarkApp) initVulkan() error {
 		return fmt.Errorf("failed to create command pool: %v", err)
 	}
 
+	return nil
+}
+
+// initWorkload creates the compute workload that is run every frame. It
+// requires initVulkan to have succeeded.
+func (app *BenchmarkApp) initWorkload() error {
+	workload, err := newGPUWorkload(app)
+	if err != nil {
+		return fmt.Errorf("failed to create GPU workload: %v", err)
+	}
+	app.workload = workload
 	return nil
 }
 
@@ -609,18 +660,6 @@ func (app *BenchmarkApp) getNvidiaGPUStats() *GPUStats {
 		stats.FanSpeed = fanSpeed // This is percentage, not RPM
 	}
 
-	// Alternative: Try to get fan speed in RPM if available
-	// NVML doesn't always provide RPM directly, so we might need to estimate
-
-	// Check for performance state throttling
-	if perfState, ret := device.GetPerformanceState(); ret == nvml.SUCCESS {
-		// P0 is maximum performance, higher numbers indicate throttling
-		// P2 and above usually indicate some form of throttling
-		if int(perfState) > 2 {
-			stats.ThrottleStatus = true
-		}
-	}
-
 	return stats
 }
 
@@ -720,13 +759,12 @@ func (app *BenchmarkApp) getGenericGPUStats() *GPUStats {
 	}
 
 	// Try to get GPU memory usage (very rough estimation)
-	if memInfo := app.readMemoryInfo(); memInfo != nil {
+	if memInfo := app.readMemoryInfo(); memInfo["MemTotal"] > 0 {
 		// This is a very rough approximation
-		estimatedGPUMem := memInfo["MemTotal"] / 8 // Assume discrete GPU has 1/8 of system memory
-		stats.MemoryTotal = estimatedGPUMem * 1024 // Convert to bytes
+		stats.MemoryTotal = memInfo["MemTotal"] / 8 // Assume discrete GPU has 1/8 of system memory
 
 		// Estimate usage based on system memory pressure
-		if memAvailable, ok := memInfo["MemAvailable"]; ok {
+		if memAvailable, ok := memInfo["MemAvailable"]; ok && memAvailable <= memInfo["MemTotal"] {
 			memUsedSystem := memInfo["MemTotal"] - memAvailable
 			usageRatio := float64(memUsedSystem) / float64(memInfo["MemTotal"])
 			stats.MemoryUsed = uint64(float64(stats.MemoryTotal) * usageRatio * 0.5) // Rough estimate
@@ -821,27 +859,55 @@ func (app *BenchmarkApp) readMemoryInfo() map[string]uint64 {
 	return memInfo
 }
 
+// renderFrame runs the workload for one frame and records its timing. In
+// simulation mode the workload runs on the CPU.
 func (app *BenchmarkApp) renderFrame() {
 	// Update animation
-	app.rotationAngle += 0.01 // Rotate ~0.57 degrees per frame
+	app.animationTime += 0.016 // ~60 FPS animation step
+	app.rotationAngle += 0.01  // Rotate ~0.57 degrees per frame
 	if app.rotationAngle > 2*math.Pi {
 		app.rotationAngle -= 2 * math.Pi
 	}
 
-	// Simulate rendering workload
-	// In a real implementation, this would record actual Vulkan commands
-	app.simulateRenderingWork()
-
-	// Update frame counter
-	app.frameCount++
-
-	// Update FPS calculation
-	now := time.Now()
-	deltaTime := now.Sub(app.lastFrameTime).Seconds()
-	if deltaTime > 0 {
-		app.currentFPS = 1.0 / deltaTime
+	if app.workload != nil {
+		if err := app.workload.renderFrame(app.animationTime); err != nil {
+			app.renderErr = err
+			return
+		}
+	} else {
+		app.simulatePasses()
+		app.simulateRenderingWork()
 	}
+
+	app.recordFrame(time.Now())
+}
+
+// recordFrame updates the frame statistics. The frame time is the time since
+// the previous frame, so it includes waiting for the next tick when the
+// workload is faster than the target FPS.
+func (app *BenchmarkApp) recordFrame(now time.Time) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	app.frameCount++
+	frameTime := now.Sub(app.lastFrameTime).Seconds()
 	app.lastFrameTime = now
+	if elapsed := now.Sub(app.startTime).Seconds(); elapsed > 0 {
+		app.avgFPS = float64(app.frameCount) / elapsed
+	}
+	if frameTime <= 0 {
+		return
+	}
+
+	app.currentFPS = 1 / frameTime
+	app.minFPS = math.Min(app.minFPS, app.currentFPS)
+	app.maxFPS = math.Max(app.maxFPS, app.currentFPS)
+
+	// Keep only last 1000 frame times for rolling statistics
+	app.frameTimesMs = append(app.frameTimesMs, frameTime*1000)
+	if len(app.frameTimesMs) > 1000 {
+		app.frameTimesMs = app.frameTimesMs[1:]
+	}
 }
 
 func (app *BenchmarkApp) simulateRenderingWork() {
@@ -857,77 +923,68 @@ func (app *BenchmarkApp) simulateRenderingWork() {
 	}
 }
 
-func (app *BenchmarkApp) runStressTest() {
-	fmt.Println("🔥 INITIATING GPU STRESS TEST")
+// runTest renders frames at the target rate until the duration has elapsed,
+// the user interrupts the test, or the GPU reports an error.
+func (app *BenchmarkApp) runTest() {
+	if app.workload != nil {
+		fmt.Println("🔥 INITIATING GPU STRESS TEST")
+	} else {
+		fmt.Println("Simulating the workload on the CPU...")
+	}
 	fmt.Println("Press Ctrl+C to stop the test at any time...")
 	fmt.Println()
 
-	app.startTime = time.Now()
-	app.lastFrameTime = time.Now()
-	app.minFPS = math.Inf(1)
-	app.maxFPS = 0
+	// Calculate complexity based on quality setting
+	app.setComplexityLevel()
 
 	// Initialize GPU monitoring
 	app.initGPUMonitoring()
 	defer app.cleanupGPUMonitoring()
 
-	// Calculate complexity based on quality setting
-	app.setComplexityLevel()
+	// Report results on Ctrl+C instead of terminating without them
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
 
-	// Start monitoring goroutine
-	go app.monitoringLoop()
+	app.startTime = time.Now()
+	app.lastFrameTime = app.startTime
+	app.minFPS = math.Inf(1)
+	app.maxFPS = 0
 
-	// Main rendering loop
-	frameInterval := time.Second / time.Duration(app.targetFPS)
-	ticker := time.NewTicker(frameInterval)
+	// Start the monitoring goroutine. It must have finished before the
+	// deferred monitoring cleanup runs.
+	stopMonitoring := make(chan struct{})
+	var monitoring sync.WaitGroup
+	monitoring.Add(1)
+	go func() {
+		defer monitoring.Done()
+		app.monitoringLoop(stopMonitoring)
+	}()
+	defer func() {
+		close(stopMonitoring)
+		monitoring.Wait()
+	}()
+
+	ticker := time.NewTicker(time.Second / time.Duration(app.targetFPS))
 	defer ticker.Stop()
+	lastDisplay := app.startTime
 
-	for range ticker.C {
-		app.performAdvancedRender()
-		app.updatePerformanceMetrics()
+	for {
+		select {
+		case <-interrupt:
+			return
+		case <-ticker.C:
+		}
 
-		// Check for exit conditions
-		if app.shouldExit() {
+		app.renderFrame()
+		if app.renderErr != nil || app.shouldExit() {
 			return
 		}
 
 		// Display stats every second
-		if time.Since(app.lastFrameTime) >= time.Second {
+		if time.Since(lastDisplay) >= time.Second {
 			app.displayLiveStats()
-			app.lastFrameTime = time.Now()
-		}
-	}
-}
-
-func (app *BenchmarkApp) runSimulation() {
-	fmt.Println("🔧 RUNNING SIMULATION MODE")
-	fmt.Println("Simulating GPU load without hardware acceleration...")
-	fmt.Println()
-
-	app.startTime = time.Now()
-	app.lastFrameTime = time.Now()
-	app.minFPS = math.Inf(1)
-	app.maxFPS = 0
-
-	// Set moderate complexity for simulation
-	app.complexityLevel = int(app.quality) + 1
-	app.particleCount = 1000 * app.complexityLevel
-
-	frameInterval := time.Second / time.Duration(app.targetFPS)
-	ticker := time.NewTicker(frameInterval)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		app.simulateAdvancedWorkload()
-		app.updatePerformanceMetrics()
-
-		if app.shouldExit() {
-			return
-		}
-
-		if time.Since(app.lastFrameTime) >= time.Second {
-			app.displayLiveStats()
-			app.lastFrameTime = time.Now()
+			lastDisplay = time.Now()
 		}
 	}
 }
@@ -935,7 +992,7 @@ func (app *BenchmarkApp) runSimulation() {
 func (app *BenchmarkApp) setComplexityLevel() {
 	// Set complexity based on quality and resolution
 	baseComplexity := int(app.quality) + 1
-	resolutionMultiplier := float64(app.resolution.Width*app.resolution.Height) / (1920.0 * 1080.0)
+	resolutionMultiplier := app.resolution.relativeSize()
 
 	app.complexityLevel = int(float64(baseComplexity) * resolutionMultiplier)
 	if app.complexityLevel < 1 {
@@ -967,12 +1024,9 @@ func (app *BenchmarkApp) getLoadDescription() string {
 	}
 }
 
-func (app *BenchmarkApp) performAdvancedRender() {
-	// Simulate complex rendering pipeline based on quality level
-	app.animationTime += 0.016 // ~60 FPS animation step
-	app.rotationAngle = float32(math.Mod(float64(app.animationTime), 2*math.Pi))
-
-	// Simulate different rendering passes based on quality
+// simulatePasses runs the CPU stand-ins for the rendering passes of the
+// selected quality level.
+func (app *BenchmarkApp) simulatePasses() {
 	switch app.quality {
 	case QualityUltra:
 		app.simulateRayTracingPass()
@@ -990,189 +1044,37 @@ func (app *BenchmarkApp) performAdvancedRender() {
 	case QualityLow:
 		app.simulateGeometryRendering()
 	}
-
-	// Perform actual Vulkan operations
-	app.renderFrame()
-
-	app.frameCount++
-
-	// Record frame timing
-	now := time.Now()
-	frameTime := now.Sub(app.lastFrameTime).Seconds() * 1000 // Convert to milliseconds
-	app.frameTimesMs = append(app.frameTimesMs, frameTime)
-
-	// Keep only last 1000 frame times for rolling statistics
-	if len(app.frameTimesMs) > 1000 {
-		app.frameTimesMs = app.frameTimesMs[1:]
-	}
 }
 
-func (app *BenchmarkApp) simulateAdvancedWorkload() {
-	app.animationTime += 0.016
-	app.rotationAngle = float32(math.Mod(float64(app.animationTime), 2*math.Pi))
-
-	// Simulate CPU-intensive work proportional to GPU complexity
-	workUnits := app.complexityLevel * 1000
-
-	// Simulate different types of computational work
-	for i := 0; i < workUnits; i++ {
-		// Simulate matrix operations
-		_ = math.Sin(float64(i)) * math.Cos(float64(app.rotationAngle))
-
-		// Simulate memory access patterns
-		if i%100 == 0 {
-			runtime.Gosched()
-		}
-	}
-
-	// Simulate particle system updates
-	for i := 0; i < app.particleCount/100; i++ {
-		_ = rand.Float64() * float64(app.complexityLevel)
-	}
-
-	app.frameCount++
-
-	// Record simulated frame timing
-	now := time.Now()
-	frameTime := now.Sub(app.lastFrameTime).Seconds() * 1000
-	app.frameTimesMs = append(app.frameTimesMs, frameTime)
-
-	if len(app.frameTimesMs) > 1000 {
-		app.frameTimesMs = app.frameTimesMs[1:]
-	}
-}
-
-// Enhanced rendering simulation functions
+// simulateRayTracingPass simulates casting rays against a few spheres.
 func (app *BenchmarkApp) simulateRayTracingPass() {
-	fmt.Println("\nRunning simulated benchmark (no GPU drivers available)...")
-	fmt.Println("This demonstrates the benchmark structure and monitoring capabilities")
-
-	duration := app.maxDuration
-	if duration == 0 {
-		duration = 5 * time.Second // Default simulation duration
-	}
-
-	targetFPS := app.targetFPS
-	if targetFPS == 0 {
-		targetFPS = 60
-	}
-
-	totalFrames := int(duration.Seconds()) * targetFPS
-
-	for i := 0; i < totalFrames; i++ {
-		app.renderFrame()
-
-		if i%targetFPS == 0 {
-			app.displayStats()
-		}
-
-		time.Sleep(time.Second / time.Duration(targetFPS))
-	}
-
-	fmt.Printf("\nSimulated benchmark complete! (%v)\n", duration)
-	app.displayFinalStats()
-}
-
-func (app *BenchmarkApp) displayStats() {
-	// Clear screen (simple approach)
-	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		fmt.Print("\033[2J\033[H")
-	}
-
-	fmt.Println("Vulkan Graphics Benchmark - Live Stats")
-	fmt.Println("=====================================")
-
-	// Runtime stats
-	elapsed := time.Since(app.startTime)
-	avgFPS := float64(app.frameCount) / elapsed.Seconds()
-
-	fmt.Printf("Runtime: %v\n", elapsed.Round(time.Second))
-	fmt.Printf("Total Frames: %d\n", app.frameCount)
-	fmt.Printf("Average FPS: %.1f\n", avgFPS)
-	fmt.Printf("Current FPS: %.1f\n", app.currentFPS)
-	fmt.Printf("Rotation Angle: %.2f radians\n", app.rotationAngle)
-
-	// GPU stats
-	gpuStats := app.getGPUStats()
-	if gpuStats != nil {
-		fmt.Printf("\nGPU Statistics (%s):\n", gpuStats.Vendor)
-		if gpuStats.Temperature > 0 {
-			fmt.Printf("Temperature: %d°C\n", gpuStats.Temperature)
-		}
-		if gpuStats.GraphicsClock > 0 {
-			fmt.Printf("Graphics Clock: %d MHz\n", gpuStats.GraphicsClock)
-		}
-		if gpuStats.MemoryClock > 0 {
-			fmt.Printf("Memory Clock: %d MHz\n", gpuStats.MemoryClock)
-		}
-		if gpuStats.GPUUtilization > 0 {
-			fmt.Printf("GPU Utilization: %d%%\n", gpuStats.GPUUtilization)
-		}
-		if gpuStats.MemoryTotal > 0 {
-			fmt.Printf("Memory Used: %.1f MB / %.1f MB (%.1f%%)\n",
-				float64(gpuStats.MemoryUsed)/1024/1024,
-				float64(gpuStats.MemoryTotal)/1024/1024,
-				float64(gpuStats.MemoryUsed)*100/float64(gpuStats.MemoryTotal))
-		}
-	} else {
-		fmt.Println("\nGPU Statistics: Not available")
-		fmt.Println("(GPU monitoring requires supported hardware and drivers)")
-	}
-
-	// System stats
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-	fmt.Printf("\nSystem Memory: %.1f MB allocated\n", float64(memStats.Alloc)/1024/1024)
-	fmt.Printf("Goroutines: %d\n", runtime.NumGoroutine())
-}
-
-func (app *BenchmarkApp) displayFinalStats() {
-	elapsed := time.Since(app.startTime)
-	avgFPS := float64(app.frameCount) / elapsed.Seconds()
-
-	fmt.Println("\n" + strings.Repeat("=", 50))
-	fmt.Println("FINAL BENCHMARK RESULTS")
-	fmt.Println(strings.Repeat("=", 50))
-	fmt.Printf("Total Runtime: %v\n", elapsed.Round(time.Millisecond))
-	fmt.Printf("Total Frames Rendered: %d\n", app.frameCount)
-	fmt.Printf("Average FPS: %.2f\n", avgFPS)
-	fmt.Printf("Final Rotation Angle: %.2f radians\n", app.rotationAngle)
-
-	// Performance rating
-	var rating string
-	switch {
-	case avgFPS >= 120:
-		rating = "Excellent"
-	case avgFPS >= 60:
-		rating = "Good"
-	case avgFPS >= 30:
-		rating = "Fair"
-	default:
-		rating = "Poor"
-	}
-	fmt.Printf("Performance Rating: %s\n", rating)
-
-	// GPU stats summary
-	gpuStats := app.getGPUStats()
-	if gpuStats != nil {
-		fmt.Printf("GPU Vendor: %s\n", gpuStats.Vendor)
-		if gpuStats.Temperature > 0 {
-			fmt.Printf("Max Temperature: %d°C\n", gpuStats.Temperature)
+	const spheres = 4
+	rayCount := app.complexityLevel * 2000
+	for i := 0; i < rayCount; i++ {
+		angle := float64(i)*0.001 + float64(app.animationTime)
+		for s := 0; s < spheres; s++ {
+			b := math.Cos(angle + float64(s))
+			_ = math.Sqrt(math.Max(0, b*b-0.5))
 		}
 	}
-
-	fmt.Println(strings.Repeat("=", 50))
 }
 
 func (app *BenchmarkApp) cleanup() {
+	if app.workload != nil {
+		app.workload.destroy()
+		app.workload = nil
+	}
 	if app.commandPool != nil {
 		vulkan.DestroyCommandPool(app.device, app.commandPool)
+		app.commandPool = nil
 	}
 	if app.device != nil {
 		vulkan.DestroyDevice(app.device)
+		app.device = nil
 	}
 	if app.instance != nil {
 		vulkan.DestroyInstance(app.instance)
+		app.instance = nil
 	}
 }
 
@@ -1191,15 +1093,15 @@ func (app *BenchmarkApp) simulateVolumetricEffects() {
 
 func (app *BenchmarkApp) simulatePostProcessing() {
 	// Simulate post-processing effects like bloom, motion blur
-	pixelCount := app.resolution.Width * app.resolution.Height
+	pixelCount := uint64(app.resolution.Width) * uint64(app.resolution.Height)
 
 	// Simulate bloom effect
-	for i := uint32(0); i < pixelCount/8; i++ {
+	for i := uint64(0); i < pixelCount/8; i++ {
 		_ = math.Exp(-float64(i)*0.001) * math.Sin(float64(app.animationTime))
 	}
 
 	// Simulate motion blur
-	for i := uint32(0); i < pixelCount/16; i++ {
+	for i := uint64(0); i < pixelCount/16; i++ {
 		_ = math.Log(1+float64(i)) * float64(app.rotationAngle)
 	}
 }
@@ -1264,27 +1166,38 @@ func (app *BenchmarkApp) simulateGeometryRendering() {
 }
 
 // Enhanced monitoring and performance tracking
-func (app *BenchmarkApp) monitoringLoop() {
+func (app *BenchmarkApp) monitoringLoop(stop <-chan struct{}) {
 	ticker := time.NewTicker(500 * time.Millisecond) // Monitor every 500ms
 	defer ticker.Stop()
 
-	for range ticker.C {
-		if app.monitoringEnabled {
-			app.collectPerformanceData()
-			app.detectArtifacts()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if app.monitoringEnabled {
+				app.collectPerformanceData()
+				app.detectArtifacts()
+			}
 		}
 	}
 }
 
 func (app *BenchmarkApp) collectPerformanceData() {
+	stats := app.getGPUStats() // may be slow, so do not hold the lock
+
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
-	now := time.Now()
-	stats := app.getGPUStats()
+	// Frame timings are recorded even if no GPU sensor is available
+	perfData := PerformanceData{Timestamp: time.Now()}
+	if len(app.frameTimesMs) > 0 {
+		perfData.FrameTime = app.frameTimesMs[len(app.frameTimesMs)-1]
+		perfData.FPS = app.currentFPS
+	}
 
 	if stats != nil {
-		stats.Timestamp = now
+		stats.Timestamp = perfData.Timestamp
 		app.statsHistory = append(app.statsHistory, *stats)
 
 		// Keep only last 1000 entries
@@ -1292,25 +1205,17 @@ func (app *BenchmarkApp) collectPerformanceData() {
 			app.statsHistory = app.statsHistory[1:]
 		}
 
-		// Record performance data
-		perfData := PerformanceData{
-			Timestamp:   now,
-			GPUTemp:     stats.Temperature,
-			PowerUsage:  stats.PowerUsage,
-			MemoryUsage: stats.MemoryUsed,
-		}
+		perfData.GPUTemp = stats.Temperature
+		perfData.PowerUsage = stats.PowerUsage
+		perfData.MemoryUsage = stats.MemoryUsed
+		perfData.GPUClock = stats.GraphicsClock
+		perfData.MemoryClock = stats.MemoryClock
+	}
 
-		if len(app.frameTimesMs) > 0 {
-			perfData.FrameTime = app.frameTimesMs[len(app.frameTimesMs)-1]
-			perfData.FPS = app.currentFPS
-		}
-
-		app.performanceLog = append(app.performanceLog, perfData)
-
-		// Keep only last 10000 entries
-		if len(app.performanceLog) > 10000 {
-			app.performanceLog = app.performanceLog[1:]
-		}
+	// Keep only last 10000 entries
+	app.performanceLog = append(app.performanceLog, perfData)
+	if len(app.performanceLog) > 10000 {
+		app.performanceLog = app.performanceLog[1:]
 	}
 }
 
@@ -1318,6 +1223,9 @@ func (app *BenchmarkApp) detectArtifacts() {
 	if !app.artifactDetection {
 		return
 	}
+
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
 
 	// Simulate artifact detection by checking for anomalies
 	if len(app.frameTimesMs) >= 10 {
@@ -1337,23 +1245,6 @@ func (app *BenchmarkApp) detectArtifacts() {
 	}
 }
 
-func (app *BenchmarkApp) updatePerformanceMetrics() {
-	now := time.Now()
-	elapsed := now.Sub(app.startTime).Seconds()
-
-	if elapsed > 0 {
-		app.currentFPS = float64(app.frameCount) / elapsed
-		app.avgFPS = app.currentFPS
-
-		if app.currentFPS < app.minFPS {
-			app.minFPS = app.currentFPS
-		}
-		if app.currentFPS > app.maxFPS {
-			app.maxFPS = app.currentFPS
-		}
-	}
-}
-
 func (app *BenchmarkApp) shouldExit() bool {
 	if app.maxDuration > 0 && time.Since(app.startTime) >= app.maxDuration {
 		return true
@@ -1364,6 +1255,11 @@ func (app *BenchmarkApp) shouldExit() bool {
 func (app *BenchmarkApp) displayLiveStats() {
 	// Clear screen and show live stats
 	fmt.Print("\033[2J\033[H") // Clear screen and move cursor to top
+
+	stats := app.getGPUStats() // may be slow, so do not hold the lock
+
+	app.mutex.RLock()
+	defer app.mutex.RUnlock()
 
 	elapsed := time.Since(app.startTime)
 
@@ -1392,7 +1288,6 @@ func (app *BenchmarkApp) displayLiveStats() {
 	fmt.Println("╠═══════════════════════════════════════════════════════════════╣")
 
 	// GPU statistics
-	stats := app.getGPUStats()
 	if stats != nil {
 		fmt.Printf("║ GPU: %-25s │ Temp: %-8d°C          ║\n",
 			stats.Vendor, stats.Temperature)
@@ -1461,14 +1356,7 @@ func (app *BenchmarkApp) calculateFrameTimePercentiles() map[int]float64 {
 	sorted := make([]float64, len(app.frameTimesMs))
 	copy(sorted, app.frameTimesMs)
 
-	// Simple bubble sort for small arrays
-	for i := 0; i < len(sorted); i++ {
-		for j := i + 1; j < len(sorted); j++ {
-			if sorted[i] > sorted[j] {
-				sorted[i], sorted[j] = sorted[j], sorted[i]
-			}
-		}
-	}
+	sort.Float64s(sorted)
 
 	percentiles := make(map[int]float64)
 	n := len(sorted)
@@ -1592,7 +1480,7 @@ func (app *BenchmarkApp) calculateBenchmarkScore(results *TestResults) int {
 	baseScore := int(results.AverageFPS * 10)
 
 	// Resolution multiplier
-	resolutionFactor := float64(app.resolution.Width*app.resolution.Height) / (1920.0 * 1080.0)
+	resolutionFactor := app.resolution.relativeSize()
 	baseScore = int(float64(baseScore) * resolutionFactor)
 
 	// Quality multiplier
@@ -1745,7 +1633,6 @@ func (app *BenchmarkApp) exportToCSV(outputDir string) {
 	}()
 
 	writer := csv.NewWriter(file)
-	defer writer.Flush()
 
 	// Write header
 	header := []string{
@@ -1766,13 +1653,19 @@ func (app *BenchmarkApp) exportToCSV(outputDir string) {
 			fmt.Sprintf("%d", data.GPUTemp),
 			fmt.Sprintf("%.2f", data.PowerUsage),
 			fmt.Sprintf("%.2f", float64(data.MemoryUsage)/(1024*1024)),
-			"", // GPU Clock - would need to be added to PerformanceData
-			"", // Memory Clock - would need to be added to PerformanceData
+			fmt.Sprintf("%d", data.GPUClock),
+			fmt.Sprintf("%d", data.MemoryClock),
 		}
 		if err := writer.Write(record); err != nil {
 			log.Printf("Failed to write CSV record: %v", err)
 			return
 		}
+	}
+
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		log.Printf("Failed to write CSV data: %v", err)
+		return
 	}
 
 	fmt.Printf("📄 Performance data exported to: %s\n", filename)

@@ -27,7 +27,7 @@ import (
 func exampleErrorHandling(device vulkan.Device) {
 	// Attempt to create a buffer with potentially invalid parameters
 	buffer, err := vulkan.CreateBuffer(device, &vulkan.BufferCreateInfo{
-		// Intentional error: size 0 is often invalid depending on usage
+		// Intentional error: the size must be greater than 0
 		Size: 0,
 		Usage: vulkan.BufferUsageUniformBufferBit,
 	})
@@ -111,42 +111,38 @@ func runApplication() {
 
 ### Handling `VK_ERROR_OUT_OF_DATE_KHR` and `VK_SUBOPTIMAL_KHR`
 
-These errors are common when working with swapchains (e.g., when resizing the window).
+These results are common when working with swapchains (e.g., when resizing the window).
 
-*   `vulkan.ErrorOutOfDateKhr`: The swapchain is no longer compatible with the surface (e.g., the window size changed). You *must* recreate the swapchain before rendering again.
-*   `vulkan.SuboptimalKhr`: The swapchain can still be used, but the surface properties no longer match exactly. You *should* recreate the swapchain for optimal performance, but it's not strictly required immediately.
+*   **Out of date** (`vulkan.ErrorOutOfDateKHR`): The swapchain is no longer compatible with the surface (e.g., the window size changed). It is returned as an error; check for it with `vulkan.IsErrorOutOfDate(err)`. You *must* recreate the swapchain before rendering again.
+*   **Suboptimal** (`vulkan.SuboptimalKHR`): The swapchain can still be used, but the surface properties no longer match exactly. This is a success code, so it is reported through a `bool` result and not as an error. You *should* recreate the swapchain, but not necessarily immediately.
 
-These are typically returned by `AcquireNextImageKHR` or `QueuePresentKHR`.
+Both are reported by `AcquireNextImage` and `QueuePresent`.
 
 ```go
-// Example pseudo-code for swapchain handling
-func drawFrame(...) {
-    imageIndex, err := vulkan.AcquireNextImageKHR(device, swapchain, timeout, imageAvailableSemaphore, nil)
+// drawFrame reports whether the swapchain has to be recreated.
+func drawFrame(device vulkan.Device, queue vulkan.Queue, swapchain vulkan.Swapchain,
+	imageAvailable, renderFinished vulkan.Semaphore) (recreate bool, err error) {
+	imageIndex, suboptimal, err := vulkan.AcquireNextImage(device, swapchain, ^uint64(0), imageAvailable, nil)
+	if vulkan.IsErrorOutOfDate(err) {
+		return true, nil // nothing was acquired: skip this frame
+	}
+	if err != nil {
+		return false, err
+	}
+	// If the swapchain is suboptimal the image was still acquired and
+	// imageAvailable will be signaled, so render and present it first.
 
-    if err != nil {
-        var vErr *vulkan.VulkanError
-        if errors.As(err, &vErr) {
-            if vErr.Result == vulkan.ErrorOutOfDateKhr {
-                // Must recreate swapchain
-                // recreateSwapchain()
-                return // Skip drawing this frame
-            } else if vErr.Result == vulkan.SuboptimalKhr {
-                // Can still render, but consider recreating soon
-                // markedForSwapchainRecreation = true
-            } else {
-                log.Fatalf("Failed to acquire image: %v", err)
-            }
-        }
-    }
+	// ... record and submit command buffers that wait for imageAvailable
+	// and signal renderFinished ...
 
-    // ... proceed with recording and submitting command buffers ...
-
-    presentErr := vulkan.QueuePresentKHR(presentQueue, &vulkan.PresentInfoKHR{...})
-    if presentErr != nil {
-         var vErr *vulkan.VulkanError
-         if errors.As(presentErr, &vErr) && (vErr.Result == vulkan.ErrorOutOfDateKhr || vErr.Result == vulkan.SuboptimalKhr) {
-             // recreateSwapchain()
-         }
-    }
+	presentSuboptimal, err := vulkan.QueuePresent(queue, &vulkan.PresentInfo{
+		WaitSemaphores: []vulkan.Semaphore{renderFinished},
+		Swapchains:     []vulkan.Swapchain{swapchain},
+		ImageIndices:   []uint32{imageIndex},
+	})
+	if vulkan.IsErrorOutOfDate(err) {
+		return true, nil
+	}
+	return suboptimal || presentSuboptimal, err
 }
 ```

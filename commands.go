@@ -136,6 +136,9 @@ const (
 
 // CmdBeginRenderPass begins a render pass
 func CmdBeginRenderPass(commandBuffer CommandBuffer, beginInfo *RenderPassBeginInfo, contents SubpassContents) {
+	if commandBuffer == nil || beginInfo == nil {
+		return
+	}
 	var cBeginInfo C.VkRenderPassBeginInfo
 	cBeginInfo.sType = C.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
 	cBeginInfo.pNext = nil
@@ -169,11 +172,17 @@ func CmdBeginRenderPass(commandBuffer CommandBuffer, beginInfo *RenderPassBeginI
 
 // CmdEndRenderPass ends a render pass
 func CmdEndRenderPass(commandBuffer CommandBuffer) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdEndRenderPass(C.VkCommandBuffer(commandBuffer))
 }
 
 // CmdNextSubpass advances to the next subpass in a render pass
 func CmdNextSubpass(commandBuffer CommandBuffer, contents SubpassContents) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdNextSubpass(C.VkCommandBuffer(commandBuffer), C.VkSubpassContents(contents))
 }
 
@@ -196,11 +205,17 @@ func CmdExecuteCommands(commandBuffer CommandBuffer, commandBuffers []CommandBuf
 
 // CmdBindPipeline binds a pipeline
 func CmdBindPipeline(commandBuffer CommandBuffer, pipelineBindPoint PipelineBindPoint, pipeline Pipeline) {
+	if commandBuffer == nil || pipeline == nil {
+		return
+	}
 	C.vkCmdBindPipeline(C.VkCommandBuffer(commandBuffer), C.VkPipelineBindPoint(pipelineBindPoint), C.VkPipeline(pipeline))
 }
 
 // CmdSetViewport sets the viewport
 func CmdSetViewport(commandBuffer CommandBuffer, firstViewport uint32, viewports []Viewport) {
+	if commandBuffer == nil {
+		return
+	}
 	if len(viewports) == 0 {
 		return
 	}
@@ -220,6 +235,9 @@ func CmdSetViewport(commandBuffer CommandBuffer, firstViewport uint32, viewports
 
 // CmdSetScissor sets the scissor rectangles
 func CmdSetScissor(commandBuffer CommandBuffer, firstScissor uint32, scissors []Rect2D) {
+	if commandBuffer == nil {
+		return
+	}
 	if len(scissors) == 0 {
 		return
 	}
@@ -290,15 +308,24 @@ type IndexType int32
 const (
 	IndexTypeUint16 IndexType = C.VK_INDEX_TYPE_UINT16
 	IndexTypeUint32 IndexType = C.VK_INDEX_TYPE_UINT32
+
+	// IndexTypeNoneKHR marks acceleration structure geometry without indices.
+	IndexTypeNoneKHR IndexType = C.VK_INDEX_TYPE_NONE_KHR
 )
 
 // CmdDraw records a draw command
 func CmdDraw(commandBuffer CommandBuffer, vertexCount, instanceCount, firstVertex, firstInstance uint32) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdDraw(C.VkCommandBuffer(commandBuffer), C.uint32_t(vertexCount), C.uint32_t(instanceCount), C.uint32_t(firstVertex), C.uint32_t(firstInstance))
 }
 
 // CmdDrawIndexed records an indexed draw command
 func CmdDrawIndexed(commandBuffer CommandBuffer, indexCount, instanceCount, firstIndex uint32, vertexOffset int32, firstInstance uint32) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdDrawIndexed(C.VkCommandBuffer(commandBuffer), C.uint32_t(indexCount), C.uint32_t(instanceCount), C.uint32_t(firstIndex), C.int32_t(vertexOffset), C.uint32_t(firstInstance))
 }
 
@@ -390,6 +417,9 @@ type BufferCopy struct {
 
 // CmdPipelineBarrier inserts a pipeline barrier
 func CmdPipelineBarrier(commandBuffer CommandBuffer, srcStageMask, dstStageMask PipelineStageFlags, dependencyFlags uint32) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdPipelineBarrier(C.VkCommandBuffer(commandBuffer), C.VkPipelineStageFlags(srcStageMask), C.VkPipelineStageFlags(dstStageMask), C.VkDependencyFlags(dependencyFlags), 0, nil, 0, nil, 0, nil)
 }
 
@@ -397,16 +427,25 @@ func CmdPipelineBarrier(commandBuffer CommandBuffer, srcStageMask, dstStageMask 
 
 // CmdDispatch dispatches compute work
 func CmdDispatch(commandBuffer CommandBuffer, groupCountX, groupCountY, groupCountZ uint32) {
+	if commandBuffer == nil {
+		return
+	}
 	C.vkCmdDispatch(C.VkCommandBuffer(commandBuffer), C.uint32_t(groupCountX), C.uint32_t(groupCountY), C.uint32_t(groupCountZ))
 }
 
 // CmdDispatchIndirect dispatches compute work with parameters from a buffer
 func CmdDispatchIndirect(commandBuffer CommandBuffer, buffer Buffer, offset DeviceSize) {
+	if commandBuffer == nil || buffer == nil {
+		return
+	}
 	C.vkCmdDispatchIndirect(C.VkCommandBuffer(commandBuffer), C.VkBuffer(buffer), C.VkDeviceSize(offset))
 }
 
 // CmdBindDescriptorSets binds descriptor sets to a command buffer
 func CmdBindDescriptorSets(commandBuffer CommandBuffer, pipelineBindPoint PipelineBindPoint, layout PipelineLayout, firstSet uint32, descriptorSets []DescriptorSet, dynamicOffsets []uint32) {
+	if commandBuffer == nil || layout == nil {
+		return
+	}
 	if len(descriptorSets) == 0 {
 		return
 	}

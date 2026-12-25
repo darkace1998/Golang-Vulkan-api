@@ -76,51 +76,6 @@ func TestGetVideoSessionMemoryBindRequirementsValidation(t *testing.T) {
 	}
 }
 
-// TestCmdDecodeVideoRejectsReferenceSlots verifies that unimplemented
-// reference slots are rejected instead of silently dropped.
-func TestCmdDecodeVideoRejectsReferenceSlots(t *testing.T) {
-	decodeInfo := &VideoDecodeInfo{}
-	decodeInfo.ReferenceSlots = make([]struct {
-		SlotIndex   int32
-		ImageView   ImageView
-		ImageLayout ImageLayout
-	}, 1)
-
-	err := CmdDecodeVideo(fakeCommandBuffer(), decodeInfo)
-	if err == nil {
-		t.Fatal("Expected error for unimplemented reference slots")
-	}
-	var validationErr *ValidationError
-	if !errors.As(err, &validationErr) {
-		t.Fatalf("Expected ValidationError, got %T: %v", err, err)
-	}
-	if validationErr.Field != "decodeInfo.ReferenceSlots" {
-		t.Errorf("Expected error for 'decodeInfo.ReferenceSlots', got '%s'", validationErr.Field)
-	}
-}
-
-// TestCmdEncodeVideoRejectsReferenceSlots is the encode counterpart.
-func TestCmdEncodeVideoRejectsReferenceSlots(t *testing.T) {
-	encodeInfo := &VideoEncodeInfo{}
-	encodeInfo.ReferenceSlots = make([]struct {
-		SlotIndex   int32
-		ImageView   ImageView
-		ImageLayout ImageLayout
-	}, 1)
-
-	err := CmdEncodeVideo(fakeCommandBuffer(), encodeInfo)
-	if err == nil {
-		t.Fatal("Expected error for unimplemented reference slots")
-	}
-	var validationErr *ValidationError
-	if !errors.As(err, &validationErr) {
-		t.Fatalf("Expected ValidationError, got %T: %v", err, err)
-	}
-	if validationErr.Field != "encodeInfo.ReferenceSlots" {
-		t.Errorf("Expected error for 'encodeInfo.ReferenceSlots', got '%s'", validationErr.Field)
-	}
-}
-
 // TestVideoEncodeCapabilityConstants tests the encode capability and feedback
 // flag values against the Vulkan headers.
 func TestVideoEncodeCapabilityConstants(t *testing.T) {

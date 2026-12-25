@@ -104,6 +104,9 @@ const (
 	DescriptorTypeUniformBufferDynamic DescriptorType = C.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
 	DescriptorTypeStorageBufferDynamic DescriptorType = C.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
 	DescriptorTypeInputAttachment      DescriptorType = C.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+
+	// DescriptorTypeAccelerationStructureKHR needs VK_KHR_acceleration_structure.
+	DescriptorTypeAccelerationStructureKHR DescriptorType = C.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
 )
 
 // DescriptorPoolCreateFlags represents descriptor pool creation flags
@@ -172,8 +175,8 @@ func DestroyImageView(device Device, imageView ImageView) {
 	if device == nil || imageView == nil {
 		return
 	}
-	C.vkDestroyImageView(C.VkDevice(device), C.VkImageView(imageView), nil)
 	untrackResource("ImageView", unsafe.Pointer(imageView))
+	C.vkDestroyImageView(C.VkDevice(device), C.VkImageView(imageView), nil)
 }
 
 // CreateSampler creates a sampler
@@ -192,6 +195,11 @@ func CreateSampler(device Device, createInfo *SamplerCreateInfo) (Sampler, error
 	cCreateInfo.magFilter = C.VkFilter(createInfo.MagFilter)
 	cCreateInfo.minFilter = C.VkFilter(createInfo.MinFilter)
 	cCreateInfo.mipmapMode = C.VK_SAMPLER_MIPMAP_MODE_LINEAR
+	if createInfo.MagFilter == FilterNearest && createInfo.MinFilter == FilterNearest {
+		// Linear mipmap filtering needs format support that a caller asking
+		// for nearest filtering did not opt into.
+		cCreateInfo.mipmapMode = C.VK_SAMPLER_MIPMAP_MODE_NEAREST
+	}
 	cCreateInfo.addressModeU = C.VkSamplerAddressMode(createInfo.AddressModeU)
 	cCreateInfo.addressModeV = C.VkSamplerAddressMode(createInfo.AddressModeV)
 	cCreateInfo.addressModeW = C.VkSamplerAddressMode(createInfo.AddressModeW)
@@ -201,8 +209,8 @@ func CreateSampler(device Device, createInfo *SamplerCreateInfo) (Sampler, error
 	cCreateInfo.compareEnable = C.VK_FALSE
 	cCreateInfo.compareOp = C.VK_COMPARE_OP_ALWAYS
 	cCreateInfo.minLod = 0.0
-	cCreateInfo.maxLod = 0.0
-	cCreateInfo.borderColor = C.VK_BORDER_COLOR_INT_OPAQUE_BLACK
+	cCreateInfo.maxLod = C.VK_LOD_CLAMP_NONE // sample every mip level of the view
+	cCreateInfo.borderColor = C.VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
 	cCreateInfo.unnormalizedCoordinates = C.VK_FALSE
 
 	var sampler C.VkSampler
@@ -220,8 +228,8 @@ func DestroySampler(device Device, sampler Sampler) {
 	if device == nil || sampler == nil {
 		return
 	}
-	C.vkDestroySampler(C.VkDevice(device), C.VkSampler(sampler), nil)
 	untrackResource("Sampler", unsafe.Pointer(sampler))
+	C.vkDestroySampler(C.VkDevice(device), C.VkSampler(sampler), nil)
 }
 
 // CreateDescriptorSetLayout creates a descriptor set layout
@@ -273,8 +281,8 @@ func DestroyDescriptorSetLayout(device Device, layout DescriptorSetLayout) {
 	if device == nil || layout == nil {
 		return
 	}
-	C.vkDestroyDescriptorSetLayout(C.VkDevice(device), C.VkDescriptorSetLayout(layout), nil)
 	untrackResource("DescriptorSetLayout", unsafe.Pointer(layout))
+	C.vkDestroyDescriptorSetLayout(C.VkDevice(device), C.VkDescriptorSetLayout(layout), nil)
 }
 
 // CreateDescriptorPool creates a descriptor pool
@@ -324,8 +332,8 @@ func DestroyDescriptorPool(device Device, pool DescriptorPool) {
 	if device == nil || pool == nil {
 		return
 	}
-	C.vkDestroyDescriptorPool(C.VkDevice(device), C.VkDescriptorPool(pool), nil)
 	untrackResource("DescriptorPool", unsafe.Pointer(pool))
+	C.vkDestroyDescriptorPool(C.VkDevice(device), C.VkDescriptorPool(pool), nil)
 }
 
 // DescriptorSetAllocateInfo contains descriptor set allocation information
@@ -454,6 +462,9 @@ type WriteDescriptorSet struct {
 	ImageInfo       []DescriptorImageInfo
 	BufferInfo      []DescriptorBufferInfo
 	TexelBufferView []BufferView
+
+	// AccelerationStructures is used with DescriptorTypeAccelerationStructureKHR.
+	AccelerationStructures []AccelerationStructureKHR
 }
 
 // CopyDescriptorSet describes a descriptor set copy operation
@@ -467,7 +478,36 @@ type CopyDescriptorSet struct {
 	DescriptorCount uint32
 }
 
-// UpdateDescriptorSets updates descriptor sets with write and copy operations
+// writeDescriptorCount returns how many descriptors a write can update: the
+// requested DescriptorCount, or all supplied elements if it is 0, but never
+// more than the info array used by the descriptor type provides.
+func writeDescriptorCount(write *WriteDescriptorSet) uint32 {
+	var supplied int
+	switch write.DescriptorType {
+	case DescriptorTypeSampler, DescriptorTypeCombinedImageSampler, DescriptorTypeSampledImage,
+		DescriptorTypeStorageImage, DescriptorTypeInputAttachment:
+		supplied = len(write.ImageInfo)
+	case DescriptorTypeUniformTexelBuffer, DescriptorTypeStorageTexelBuffer:
+		supplied = len(write.TexelBufferView)
+	case DescriptorTypeUniformBuffer, DescriptorTypeStorageBuffer,
+		DescriptorTypeUniformBufferDynamic, DescriptorTypeStorageBufferDynamic:
+		supplied = len(write.BufferInfo)
+	case DescriptorTypeAccelerationStructureKHR:
+		supplied = len(write.AccelerationStructures)
+	default:
+		return 0 // other types take their data from structs that are not supported here
+	}
+	if write.DescriptorCount == 0 || uint64(write.DescriptorCount) > uint64(supplied) {
+		return uint32(supplied)
+	}
+	return write.DescriptorCount
+}
+
+// UpdateDescriptorSets updates descriptor sets with write and copy operations.
+//
+// A DescriptorCount of 0, or one larger than the matching info array, is
+// replaced by the length of that array; writes without any info are skipped.
+//
 // Note: This function follows the Vulkan API which is void and doesn't return errors.
 // If device is nil, the function returns early without performing any operation.
 func UpdateDescriptorSets(device Device, writes []WriteDescriptorSet, copies []CopyDescriptorSet) {
@@ -486,6 +526,17 @@ func UpdateDescriptorSets(device Device, writes []WriteDescriptorSet, copies []C
 	var allTexelBufferViews [][]C.VkBufferView
 
 	if len(writes) > 0 {
+		// The driver reads descriptorCount elements from the info array of the
+		// descriptor type, so writes that do not provide any are dropped.
+		usable := make([]WriteDescriptorSet, 0, len(writes))
+		for _, write := range writes {
+			write.DescriptorCount = writeDescriptorCount(&write)
+			if write.DescriptorCount > 0 {
+				usable = append(usable, write)
+			}
+		}
+		writes = usable
+
 		cWrites = make([]C.VkWriteDescriptorSet, len(writes))
 		allImageInfos = make([][]C.VkDescriptorImageInfo, len(writes))
 		allBufferInfos = make([][]C.VkDescriptorBufferInfo, len(writes))
@@ -532,6 +583,11 @@ func UpdateDescriptorSets(device Device, writes []WriteDescriptorSet, copies []C
 				}
 				pinner.Pin(&allTexelBufferViews[i][0])
 				cWrites[i].pTexelBufferView = &allTexelBufferViews[i][0]
+			}
+
+			// Acceleration structures are passed in a chained struct.
+			if write.DescriptorType == DescriptorTypeAccelerationStructureKHR {
+				cWrites[i].pNext = buildCWriteAccelerationStructures(write.AccelerationStructures[:write.DescriptorCount], &pinner)
 			}
 		}
 	}

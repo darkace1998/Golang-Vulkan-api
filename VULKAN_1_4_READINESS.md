@@ -10,7 +10,7 @@ As of the current release, the library provides fundamental support for Vulkan 1
 *   **Version Querying:** You can use `vulkan.Version14` to check if the underlying Vulkan implementation supports version 1.4 (e.g., using `EnumerateInstanceVersion()`).
 *   **Instance Creation:** You can request a Vulkan 1.4 instance by setting `APIVersion: vulkan.Version14` in your `ApplicationInfo` struct when calling `CreateInstance()`.
 
-**Important Note:** Requesting `vulkan.Version14` during instance creation will only succeed if the user's system has a Vulkan driver and runtime installed that supports Vulkan 1.4. Otherwise, instance creation will fail with an error like `VK_ERROR_INCOMPATIBLE_DRIVER`.
+**Important Note:** A successful `CreateInstance()` does not mean that Vulkan 1.4 is available. `APIVersion` is the highest version the application intends to use, and implementations of Vulkan 1.1 or later accept any value; only Vulkan 1.0 implementations return `VK_ERROR_INCOMPATIBLE_DRIVER`. Check `EnumerateInstanceVersion()` for the version supported by the loader and `GetPhysicalDeviceProperties().APIVersion` for the version supported by each device.
 
 ### Example Usage
 
@@ -51,7 +51,7 @@ func main() {
 
     instance, err := vulkan.CreateInstance(instanceCreateInfo)
     if err != nil {
-        log.Fatalf("Failed to create Vulkan instance: %v (Driver might not support 1.4)", err)
+        log.Fatalf("Failed to create Vulkan instance: %v", err)
     }
     defer vulkan.DestroyInstance(instance)
 

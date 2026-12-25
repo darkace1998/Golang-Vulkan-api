@@ -2,6 +2,7 @@ package vulkan
 
 /*
 #include <vulkan/vulkan.h>
+#include "video_av1_compat.h"
 #include <stdlib.h>
 #include <string.h>
 */
@@ -24,11 +25,40 @@ type DeviceCreateInfo struct {
 	EnabledExtensionNames []string
 	EnabledFeatures       *PhysicalDeviceFeatures
 
-	// EnableTimelineSemaphores chains VkPhysicalDeviceTimelineSemaphoreFeatures
-	// with timelineSemaphore enabled (Vulkan 1.2+). Required before using
-	// CreateTimelineSemaphore, WaitSemaphores, or SignalSemaphore on the
-	// created device.
+	// EnableTimelineSemaphores enables the timelineSemaphore feature (Vulkan
+	// 1.2+). Required before using CreateTimelineSemaphore, WaitSemaphores, or
+	// SignalSemaphore on the created device. It can be combined with
+	// EnabledVulkan12Features, whose TimelineSemaphore field is equivalent.
 	EnableTimelineSemaphores bool
+
+	// EnabledVulkan11Features and EnabledVulkan12Features enable core features
+	// of Vulkan 1.1 and 1.2; both require a Vulkan 1.2 device.
+	EnabledVulkan11Features *PhysicalDeviceVulkan11Features
+	EnabledVulkan12Features *PhysicalDeviceVulkan12Features
+
+	// EnabledVulkan13Features enables core features of Vulkan 1.3. It is
+	// required for QueueSubmit2 (Synchronization2), CmdBeginRendering
+	// (DynamicRendering), private data slots (PrivateData) and the
+	// GetDevice*MemoryRequirements functions (Maintenance4).
+	EnabledVulkan13Features *PhysicalDeviceVulkan13Features
+
+	// EnableAccelerationStructure enables the accelerationStructure feature of
+	// VK_KHR_acceleration_structure. The extension also requires
+	// VK_KHR_deferred_host_operations and the BufferDeviceAddress feature.
+	EnableAccelerationStructure bool
+
+	// EnableRayTracingPipeline enables the rayTracingPipeline feature of
+	// VK_KHR_ray_tracing_pipeline, which requires
+	// VK_KHR_acceleration_structure.
+	EnableRayTracingPipeline bool
+
+	// EnabledMeshShaderFeatures enables features of VK_EXT_mesh_shader. It is
+	// required for the CmdDrawMeshTasks functions.
+	EnabledMeshShaderFeatures *PhysicalDeviceMeshShaderFeaturesEXT
+
+	// EnableVideoEncodeAV1 enables the videoEncodeAV1 feature of
+	// VK_KHR_video_encode_av1.
+	EnableVideoEncodeAV1 bool
 }
 
 // PhysicalDeviceFeatures contains physical device features
@@ -208,7 +238,8 @@ func validateQueueCreateInfos(queueCreateInfos []DeviceQueueCreateInfo) error {
 			return NewValidationError("QueueCreateInfos", "queue family exceeds maximum of 16 queues")
 		}
 		for _, priority := range qci.QueuePriorities {
-			if priority < 0.0 || priority > 1.0 {
+			// Written so that NaN is rejected as well.
+			if !(priority >= 0.0 && priority <= 1.0) {
 				return NewValidationError("QueueCreateInfos", "queue priority must be between 0.0 and 1.0")
 			}
 		}
@@ -239,6 +270,92 @@ func validateDeviceLayersAndExtensions(createInfo *DeviceCreateInfo) error {
 	return nil
 }
 
+// buildFeatureChain converts the optional feature structs of a device create
+// info to a pNext chain in C memory. The result must be released with
+// freeFeatureChain, even if an error is returned.
+func buildFeatureChain(createInfo *DeviceCreateInfo) (*C.VkBaseOutStructure, error) {
+	enabledVulkan12 := createInfo.EnabledVulkan12Features
+	if createInfo.EnableTimelineSemaphores && enabledVulkan12 != nil {
+		// The standalone timeline struct and the Vulkan 1.2 struct must not
+		// both be chained, so merge the request.
+		merged := *enabledVulkan12
+		merged.TimelineSemaphore = true
+		enabledVulkan12 = &merged
+	}
+
+	var chain *C.VkBaseOutStructure
+	ok := true
+	if createInfo.EnableTimelineSemaphores && enabledVulkan12 == nil {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceTimelineSemaphoreFeatures{
+			sType:             C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+			timelineSemaphore: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnabledVulkan11Features != nil {
+		ok = ok && chainFeatures(&chain, createInfo.EnabledVulkan11Features.toC())
+	}
+	if enabledVulkan12 != nil {
+		ok = ok && chainFeatures(&chain, enabledVulkan12.toC())
+	}
+	if createInfo.EnabledVulkan13Features != nil {
+		ok = ok && chainFeatures(&chain, createInfo.EnabledVulkan13Features.toC())
+	}
+	if createInfo.EnableAccelerationStructure {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceAccelerationStructureFeaturesKHR{
+			sType:                 C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+			accelerationStructure: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnableRayTracingPipeline {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceRayTracingPipelineFeaturesKHR{
+			sType:              C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+			rayTracingPipeline: C.VK_TRUE,
+		})
+	}
+	if createInfo.EnableVideoEncodeAV1 {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceVideoEncodeAV1FeaturesKHR{
+			sType:          C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR,
+			videoEncodeAV1: C.VK_TRUE,
+		})
+	}
+	if f := createInfo.EnabledMeshShaderFeatures; f != nil {
+		ok = ok && chainFeatures(&chain, C.VkPhysicalDeviceMeshShaderFeaturesEXT{
+			sType:                                  C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+			taskShader:                             C.VkBool32(f.TaskShader),
+			meshShader:                             C.VkBool32(f.MeshShader),
+			multiviewMeshShader:                    C.VkBool32(f.MultiviewMeshShader),
+			primitiveFragmentShadingRateMeshShader: C.VkBool32(f.PrimitiveFragmentShadingRateMeshShader),
+			meshShaderQueries:                      C.VkBool32(f.MeshShaderQueries),
+		})
+	}
+	if !ok {
+		return chain, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for device features")
+	}
+	return chain, nil
+}
+
+// chainFeatures copies a feature struct, which must have a nil pNext, to C
+// memory and prepends it to the chain. It returns false if out of memory.
+func chainFeatures[T any](chain **C.VkBaseOutStructure, features T) bool {
+	p := C.malloc(C.size_t(unsafe.Sizeof(features)))
+	if p == nil {
+		return false
+	}
+	*(*T)(p) = features
+	base := (*C.VkBaseOutStructure)(p)
+	base.pNext = *chain
+	*chain = base
+	return true
+}
+
+func freeFeatureChain(chain *C.VkBaseOutStructure) {
+	for chain != nil {
+		next := chain.pNext
+		C.free(unsafe.Pointer(chain))
+		chain = next
+	}
+}
+
 // CreateDevice creates a logical device
 func CreateDevice(physicalDevice PhysicalDevice, createInfo *DeviceCreateInfo) (Device, error) {
 	if err := validateDeviceCreateInfo(physicalDevice, createInfo); err != nil {
@@ -261,17 +378,12 @@ func CreateDevice(physicalDevice PhysicalDevice, createInfo *DeviceCreateInfo) (
 
 	// Optional feature structs chained via pNext, allocated in C memory like
 	// the rest of the create info.
-	if createInfo.EnableTimelineSemaphores {
-		cTimelineFeatures := (*C.VkPhysicalDeviceTimelineSemaphoreFeatures)(C.malloc(C.sizeof_VkPhysicalDeviceTimelineSemaphoreFeatures))
-		if cTimelineFeatures == nil {
-			return nil, NewVulkanError(ErrorOutOfHostMemory, "CreateDevice", "failed to allocate memory for timeline semaphore features")
-		}
-		defer C.free(unsafe.Pointer(cTimelineFeatures))
-		C.memset(unsafe.Pointer(cTimelineFeatures), 0, C.sizeof_VkPhysicalDeviceTimelineSemaphoreFeatures)
-		cTimelineFeatures.sType = C.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES
-		cTimelineFeatures.timelineSemaphore = C.VK_TRUE
-		cCreateInfoPtr.pNext = unsafe.Pointer(cTimelineFeatures)
+	featureChain, err := buildFeatureChain(createInfo)
+	defer freeFeatureChain(featureChain)
+	if err != nil {
+		return nil, err
 	}
+	cCreateInfoPtr.pNext = unsafe.Pointer(featureChain)
 
 	// Queue create infos - allocate in C memory
 	var cQueueCreateInfosPtr *C.VkDeviceQueueCreateInfo
@@ -391,17 +503,26 @@ func DestroyDevice(device Device) {
 	if device == nil {
 		return
 	}
-	C.vkDestroyDevice(C.VkDevice(device), nil)
 	untrackResource("Device", unsafe.Pointer(device))
 
-	// Drop any cached device-level extension function pointers.
+	// Drop any cached device-level extension function pointers. This happens
+	// before the device is destroyed because its handle may be reused by a
+	// device created concurrently.
 	unloadMeshShaderFunctions(device)
 	unloadRayTracingFunctions(device)
+	unloadAccelerationStructureFunctions(device)
 	unloadVideoDeviceFunctions(device)
+	unloadVideoSessionFunctions(device)
+
+	C.vkDestroyDevice(C.VkDevice(device), nil)
 }
 
 // GetDeviceQueue gets a device queue
 func GetDeviceQueue(device Device, queueFamilyIndex, queueIndex uint32) Queue {
+	if device == nil {
+		return nil
+	}
+
 	var queue C.VkQueue
 	C.vkGetDeviceQueue(C.VkDevice(device), C.uint32_t(queueFamilyIndex), C.uint32_t(queueIndex), &queue)
 	return Queue(queue)
@@ -435,6 +556,10 @@ func DeviceWaitIdle(device Device) error {
 
 // GetPhysicalDeviceFeatures gets physical device features
 func GetPhysicalDeviceFeatures(physicalDevice PhysicalDevice) PhysicalDeviceFeatures {
+	if physicalDevice == nil {
+		return PhysicalDeviceFeatures{}
+	}
+
 	var cFeatures C.VkPhysicalDeviceFeatures
 	C.vkGetPhysicalDeviceFeatures(C.VkPhysicalDevice(physicalDevice), &cFeatures)
 	return physicalDeviceFeaturesFromC(&cFeatures)
@@ -442,6 +567,10 @@ func GetPhysicalDeviceFeatures(physicalDevice PhysicalDevice) PhysicalDeviceFeat
 
 // GetPhysicalDeviceMemoryProperties gets physical device memory properties
 func GetPhysicalDeviceMemoryProperties(physicalDevice PhysicalDevice) PhysicalDeviceMemoryProperties {
+	if physicalDevice == nil {
+		return PhysicalDeviceMemoryProperties{}
+	}
+
 	var cProps C.VkPhysicalDeviceMemoryProperties
 	C.vkGetPhysicalDeviceMemoryProperties(C.VkPhysicalDevice(physicalDevice), &cProps)
 
@@ -469,29 +598,25 @@ func GetPhysicalDeviceMemoryProperties(physicalDevice PhysicalDevice) PhysicalDe
 
 // EnumerateDeviceExtensionProperties enumerates device extension properties
 func EnumerateDeviceExtensionProperties(physicalDevice PhysicalDevice, layerName string) ([]ExtensionProperties, error) {
+	if physicalDevice == nil {
+		return nil, NewValidationError("physicalDevice", "cannot be nil")
+	}
+
 	var cLayerName *C.char
 	if layerName != "" {
 		cLayerName = C.CString(layerName)
 		defer C.free(unsafe.Pointer(cLayerName))
 	}
 
-	var propertyCount C.uint32_t
-	result := Result(C.vkEnumerateDeviceExtensionProperties(C.VkPhysicalDevice(physicalDevice), cLayerName, &propertyCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateDeviceExtensionProperties", "failed to get extension count")
+	cProperties, err := enumerateVk("EnumerateDeviceExtensionProperties", "extensions", nil,
+		func(count *C.uint32_t, items *C.VkExtensionProperties) Result {
+			return Result(C.vkEnumerateDeviceExtensionProperties(C.VkPhysicalDevice(physicalDevice), cLayerName, count, items))
+		})
+	if err != nil || len(cProperties) == 0 {
+		return nil, err
 	}
 
-	if propertyCount == 0 {
-		return nil, nil
-	}
-
-	cProperties := make([]C.VkExtensionProperties, propertyCount)
-	result = Result(C.vkEnumerateDeviceExtensionProperties(C.VkPhysicalDevice(physicalDevice), cLayerName, &propertyCount, &cProperties[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "EnumerateDeviceExtensionProperties", "failed to enumerate extensions")
-	}
-
-	properties := make([]ExtensionProperties, propertyCount)
+	properties := make([]ExtensionProperties, len(cProperties))
 	for i := range properties {
 		properties[i].ExtensionName = C.GoString(&cProperties[i].extensionName[0])
 		properties[i].SpecVersion = uint32(cProperties[i].specVersion)

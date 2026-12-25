@@ -1,14 +1,21 @@
 package vulkan
 
-import (
-	"errors"
-	"testing"
-)
+import "testing"
 
-// Tests are empty to pass for now while fixing platform specific issues.
-// A more complete test should consider platform build constraints.
+func TestDestroySurfaceIgnoresNil(t *testing.T) {
+	DestroySurface(nil, Surface(fakeHandle()))
+	DestroySurface(Instance(fakeHandle()), nil)
+}
 
-func TestDummy(t *testing.T) {
-	_ = errors.New("dummy")
-	// Dummy test
+func TestSurfaceQueriesValidation(t *testing.T) {
+	physicalDevice, surface := PhysicalDevice(fakeHandle()), Surface(fakeHandle())
+	if _, err := GetPhysicalDeviceSurfaceFormats(nil, surface); !isValidationError(err) {
+		t.Errorf("nil physical device: err = %v", err)
+	}
+	if _, err := GetPhysicalDeviceSurfaceFormats(physicalDevice, nil); !isValidationError(err) {
+		t.Errorf("nil surface: err = %v", err)
+	}
+	if _, err := GetPhysicalDeviceSurfacePresentModes(physicalDevice, nil); !isValidationError(err) {
+		t.Errorf("nil surface: err = %v", err)
+	}
 }

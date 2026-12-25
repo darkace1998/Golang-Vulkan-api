@@ -167,8 +167,8 @@ func DestroySwapchain(device Device, swapchain Swapchain) {
 	if device == nil || swapchain == nil {
 		return
 	}
-	C.vkDestroySwapchainKHR(C.VkDevice(device), C.VkSwapchainKHR(swapchain), nil)
 	untrackResource("Swapchain", unsafe.Pointer(swapchain))
+	C.vkDestroySwapchainKHR(C.VkDevice(device), C.VkSwapchainKHR(swapchain), nil)
 }
 
 // GetSwapchainImages gets the swapchain images
@@ -180,23 +180,15 @@ func GetSwapchainImages(device Device, swapchain Swapchain) ([]Image, error) {
 		return nil, NewValidationError("swapchain", "cannot be nil")
 	}
 
-	var imageCount C.uint32_t
-	result := Result(C.vkGetSwapchainImagesKHR(C.VkDevice(device), C.VkSwapchainKHR(swapchain), &imageCount, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetSwapchainImages", "Vulkan swapchain images query failed")
+	cImages, err := enumerateVk("GetSwapchainImages", "swapchain images", nil,
+		func(count *C.uint32_t, items *C.VkImage) Result {
+			return Result(C.vkGetSwapchainImagesKHR(C.VkDevice(device), C.VkSwapchainKHR(swapchain), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
 
-	if imageCount == 0 {
-		return []Image{}, nil
-	}
-
-	cImages := make([]C.VkImage, imageCount)
-	result = Result(C.vkGetSwapchainImagesKHR(C.VkDevice(device), C.VkSwapchainKHR(swapchain), &imageCount, &cImages[0]))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetSwapchainImages", "Vulkan swapchain images query failed")
-	}
-
-	images := make([]Image, imageCount)
+	images := make([]Image, len(cImages))
 	for i := range images {
 		images[i] = Image(cImages[i])
 	}

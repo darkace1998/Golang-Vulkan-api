@@ -118,6 +118,10 @@ const (
 	PipelineStageHostBit                         PipelineStageFlags = C.VK_PIPELINE_STAGE_HOST_BIT
 	PipelineStageAllGraphicsBit                  PipelineStageFlags = C.VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
 	PipelineStageAllCommandsBit                  PipelineStageFlags = C.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+
+	// Stages of VK_KHR_acceleration_structure and VK_KHR_ray_tracing_pipeline
+	PipelineStageAccelerationStructureBuildBitKHR PipelineStageFlags = C.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+	PipelineStageRayTracingShaderBitKHR           PipelineStageFlags = C.VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
 )
 
 // SemaphoreCreateInfo contains semaphore creation information
@@ -167,8 +171,8 @@ func DestroyCommandPool(device Device, commandPool CommandPool) {
 	if device == nil || commandPool == nil {
 		return
 	}
-	C.vkDestroyCommandPool(C.VkDevice(device), C.VkCommandPool(commandPool), nil)
 	untrackResource("CommandPool", unsafe.Pointer(commandPool))
+	C.vkDestroyCommandPool(C.VkDevice(device), C.VkCommandPool(commandPool), nil)
 }
 
 // AllocateCommandBuffers allocates command buffers
@@ -181,6 +185,9 @@ func AllocateCommandBuffers(device Device, allocateInfo *CommandBufferAllocateIn
 	}
 	if allocateInfo.CommandBufferCount == 0 {
 		return nil, NewValidationError("allocateInfo.CommandBufferCount", "must be greater than zero")
+	}
+	if allocateInfo.CommandPool == nil {
+		return nil, NewValidationError("allocateInfo.CommandPool", "cannot be nil")
 	}
 
 	var cAllocateInfo C.VkCommandBufferAllocateInfo
@@ -199,7 +206,7 @@ func AllocateCommandBuffers(device Device, allocateInfo *CommandBufferAllocateIn
 	commandBuffers := make([]CommandBuffer, allocateInfo.CommandBufferCount)
 	for i := range commandBuffers {
 		commandBuffers[i] = CommandBuffer(cCommandBuffers[i])
-		trackResource("CommandBuffer", unsafe.Pointer(commandBuffers[i]))
+		trackChildResource("CommandBuffer", unsafe.Pointer(commandBuffers[i]), "CommandPool", unsafe.Pointer(allocateInfo.CommandPool))
 	}
 
 	return commandBuffers, nil
@@ -388,8 +395,8 @@ func DestroySemaphore(device Device, semaphore Semaphore) {
 	if device == nil || semaphore == nil {
 		return
 	}
-	C.vkDestroySemaphore(C.VkDevice(device), C.VkSemaphore(semaphore), nil)
 	untrackResource("Semaphore", unsafe.Pointer(semaphore))
+	C.vkDestroySemaphore(C.VkDevice(device), C.VkSemaphore(semaphore), nil)
 }
 
 // CreateFence creates a fence
@@ -421,8 +428,8 @@ func DestroyFence(device Device, fence Fence) {
 	if device == nil || fence == nil {
 		return
 	}
-	C.vkDestroyFence(C.VkDevice(device), C.VkFence(fence), nil)
 	untrackResource("Fence", unsafe.Pointer(fence))
+	C.vkDestroyFence(C.VkDevice(device), C.VkFence(fence), nil)
 }
 
 // WaitForFences waits for fences to be signaled.
@@ -480,7 +487,9 @@ func ResetFences(device Device, fences []Fence) error {
 	return nil
 }
 
-// GetFenceStatus gets fence status
+// GetFenceStatus gets fence status. The result is Success for a signaled and
+// NotReady for an unsignaled fence, both with a nil error; anything else, such
+// as a lost device, is reported as an error.
 func GetFenceStatus(device Device, fence Fence) (Result, error) {
 	if device == nil {
 		return 0, NewValidationError("device", "cannot be nil")
@@ -488,7 +497,11 @@ func GetFenceStatus(device Device, fence Fence) (Result, error) {
 	if fence == nil {
 		return 0, NewValidationError("fence", "cannot be nil")
 	}
-	return Result(C.vkGetFenceStatus(C.VkDevice(device), C.VkFence(fence))), nil
+	result := Result(C.vkGetFenceStatus(C.VkDevice(device), C.VkFence(fence)))
+	if result != Success && result != NotReady {
+		return result, NewVulkanError(result, "GetFenceStatus", "failed to get fence status")
+	}
+	return result, nil
 }
 
 // ============================================================================
@@ -531,18 +544,25 @@ func TrimCommandPool(device Device, commandPool CommandPool) {
 // Multi-threaded Command Buffer Recording Helpers
 // ============================================================================
 
-// ThreadLocalCommandPool represents a command pool for thread-local use
+// ThreadLocalCommandPool represents a command pool for thread-local use.
+//
+// CommandBuffers lists the buffers handed out since the last Reset. Reset
+// recycles them, so they must not be used afterwards, and a buffer that is
+// freed individually must also be removed from the list.
 type ThreadLocalCommandPool struct {
 	Device         Device
 	CommandPool    CommandPool
 	CommandBuffers []CommandBuffer
+
+	levels map[CommandBuffer]CommandBufferLevel   // level of every buffer allocated by the pool
+	free   map[CommandBufferLevel][]CommandBuffer // recycled buffers ready for reuse
 }
 
-// CreateThreadLocalCommandPool creates a command pool optimized for thread-local use
-// Uses TRANSIENT and RESET_COMMAND_BUFFER flags for efficient per-frame recording
+// createCommandPoolFunc is a variable allowing tests to mock CreateCommandPool
 var createCommandPoolFunc = CreateCommandPool
 
-// CreateThreadLocalCommandPool creates a thread local command pool
+// CreateThreadLocalCommandPool creates a command pool optimized for thread-local use.
+// Uses TRANSIENT and RESET_COMMAND_BUFFER flags for efficient per-frame recording.
 func CreateThreadLocalCommandPool(device Device, queueFamilyIndex uint32) (*ThreadLocalCommandPool, error) {
 	if device == nil {
 		return nil, NewValidationError("device", "cannot be nil")
@@ -565,43 +585,47 @@ func CreateThreadLocalCommandPool(device Device, queueFamilyIndex uint32) (*Thre
 
 // AllocatePrimaryCommandBuffer allocates a primary command buffer from the pool
 func (pool *ThreadLocalCommandPool) AllocatePrimaryCommandBuffer() (CommandBuffer, error) {
-	if pool == nil {
-		return nil, NewValidationError("pool", "cannot be nil")
-	}
-
-	commandBuffers, err := AllocateCommandBuffers(pool.Device, &CommandBufferAllocateInfo{
-		CommandPool:        pool.CommandPool,
-		Level:              CommandBufferLevelPrimary,
-		CommandBufferCount: 1,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	pool.CommandBuffers = append(pool.CommandBuffers, commandBuffers[0])
-	return commandBuffers[0], nil
+	return pool.allocate(CommandBufferLevelPrimary)
 }
 
 // AllocateSecondaryCommandBuffer allocates a secondary command buffer from the pool
 func (pool *ThreadLocalCommandPool) AllocateSecondaryCommandBuffer() (CommandBuffer, error) {
+	return pool.allocate(CommandBufferLevelSecondary)
+}
+
+// allocate returns a recycled command buffer of the given level, or allocates
+// a new one if there is none.
+func (pool *ThreadLocalCommandPool) allocate(level CommandBufferLevel) (CommandBuffer, error) {
 	if pool == nil {
 		return nil, NewValidationError("pool", "cannot be nil")
 	}
 
+	if free := pool.free[level]; len(free) > 0 {
+		commandBuffer := free[len(free)-1]
+		pool.free[level] = free[:len(free)-1]
+		pool.CommandBuffers = append(pool.CommandBuffers, commandBuffer)
+		return commandBuffer, nil
+	}
+
 	commandBuffers, err := AllocateCommandBuffers(pool.Device, &CommandBufferAllocateInfo{
 		CommandPool:        pool.CommandPool,
-		Level:              CommandBufferLevelSecondary,
+		Level:              level,
 		CommandBufferCount: 1,
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	if pool.levels == nil {
+		pool.levels = make(map[CommandBuffer]CommandBufferLevel)
+	}
+	pool.levels[commandBuffers[0]] = level
 	pool.CommandBuffers = append(pool.CommandBuffers, commandBuffers[0])
 	return commandBuffers[0], nil
 }
 
-// Reset resets the command pool and clears tracked command buffers
+// Reset resets the command pool and recycles the command buffers it has handed
+// out: later allocations reuse them instead of growing the pool.
 func (pool *ThreadLocalCommandPool) Reset() error {
 	if pool == nil {
 		return NewValidationError("pool", "cannot be nil")
@@ -612,9 +636,22 @@ func (pool *ThreadLocalCommandPool) Reset() error {
 		return err
 	}
 
-	// Clear tracked command buffers (allow GC if batch size varies significantly)
-	pool.CommandBuffers = make([]CommandBuffer, 0)
+	pool.recycle()
 	return nil
+}
+
+// recycle moves the tracked command buffers to the free lists.
+func (pool *ThreadLocalCommandPool) recycle() {
+	if pool.free == nil {
+		pool.free = make(map[CommandBufferLevel][]CommandBuffer)
+	}
+	for _, commandBuffer := range pool.CommandBuffers {
+		// Buffers that were not allocated by this pool have no known level.
+		if level, ok := pool.levels[commandBuffer]; ok {
+			pool.free[level] = append(pool.free[level], commandBuffer)
+		}
+	}
+	pool.CommandBuffers = make([]CommandBuffer, 0)
 }
 
 // Destroy destroys the thread-local command pool
@@ -623,5 +660,7 @@ func (pool *ThreadLocalCommandPool) Destroy() {
 		DestroyCommandPool(pool.Device, pool.CommandPool)
 		pool.CommandPool = nil
 		pool.CommandBuffers = nil
+		pool.levels = nil
+		pool.free = nil
 	}
 }

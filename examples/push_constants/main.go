@@ -18,15 +18,20 @@ import (
 //   - Command buffer recording with draw commands
 //   - GPU execution and synchronisation
 
-// Vertex represents a 2D vertex with position (x, y) and color (r, g, b).
-// Packed as 5 floats = 20 bytes per vertex.
-// PushConstantsData matches the push constant block in the shader
+// PushConstantsData matches the push constant block in the shader:
+//
+//	layout(push_constant) uniform PushConstants { vec2 offset; vec3 color; };
+//
+// The block uses std430 layout, which aligns a vec3 to 16 bytes, so color
+// starts at byte 16 and not directly after offset.
 type PushConstantsData struct {
 	OffsetX, OffsetY       float32
+	_                      [2]float32
 	ColorR, ColorG, ColorB float32
 }
 
-// Vertex represents a vertex with a 2D position and an RGB color
+// Vertex represents a 2D vertex with position (x, y) and color (r, g, b).
+// Packed as 5 floats = 20 bytes per vertex.
 type Vertex struct {
 	PosX, PosY             float32
 	ColorR, ColorG, ColorB float32
@@ -629,7 +634,7 @@ func main() {
 	fmt.Println("     BeginRenderPass (clear to dark blue)")
 	fmt.Println("     BindPipeline (graphics)")
 	fmt.Println("     BindVertexBuffers")
-	fmt.Println("     Draw (3 vertices, 1 instance)")
+	fmt.Println("     Draw 3 triangles (3 vertices, 1 instance each)")
 	fmt.Println("     EndRenderPass")
 
 	// -----------------------------------------------------------------------
@@ -665,7 +670,7 @@ func main() {
 	fmt.Println("  ✓ Rasterization state (fill, back-face cull, CCW)")
 	fmt.Println("  ✓ Multisample state (1 sample)")
 	fmt.Println("  ✓ Color blend state (no blending, write RGBA)")
-	fmt.Println("  ✓ Pipeline layout (empty)")
+	fmt.Println("  ✓ Pipeline layout (with push constant range)")
 	fmt.Println()
 	fmt.Println("Rendering commands demonstrated:")
 	fmt.Println("  ✓ CmdBeginRenderPass / CmdEndRenderPass")

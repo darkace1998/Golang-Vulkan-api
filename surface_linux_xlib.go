@@ -41,5 +41,6 @@ func CreateXlibSurfaceKHR(instance Instance, createInfo *XlibSurfaceCreateInfoKH
 	if result != Success {
 		return nil, NewVulkanError(result, "CreateXlibSurfaceKHR", "failed to create Xlib surface")
 	}
+	trackResource("Surface", unsafe.Pointer(surface))
 	return Surface(surface), nil
 }
