@@ -84,15 +84,24 @@ func DestroyQueryPool(device Device, queryPool QueryPool) {
 	if device == nil || queryPool == nil {
 		return
 	}
-	C.vkDestroyQueryPool(C.VkDevice(device), C.VkQueryPool(queryPool), nil)
 	untrackResource("QueryPool", unsafe.Pointer(queryPool))
+	C.vkDestroyQueryPool(C.VkDevice(device), C.VkQueryPool(queryPool), nil)
+}
+
+// queryValueCount returns how many values a single-counter query writes: the
+// counter, followed by the availability or status value if requested.
+func queryValueCount(flags QueryResultFlags) uint64 {
+	if flags&(QueryResultWithAvailability|QueryResultWithStatusKHR) != 0 {
+		return 2
+	}
+	return 1
 }
 
 // GetQueryPoolResults retrieves results from a query pool as a byte slice.
 //
 // stride is the byte distance between the results of consecutive queries.
 // A stride of 0 derives the stride from flags (4 or 8 bytes, doubled when
-// QueryResultWithAvailability is set), which is only correct for query types
+// QueryResultWithAvailability or QueryResultWithStatusKHR is set), which is only correct for query types
 // that write a single counter per query (occlusion, timestamp). Pipeline
 // statistics queries write one counter per enabled statistic bit and must
 // pass an explicit stride of numStatistics x 4 (or x 8 with QueryResult64Bit).
@@ -115,20 +124,20 @@ func GetQueryPoolResults(device Device, queryPool QueryPool, firstQuery, queryCo
 		return nil, 0, NewValidationError("dataSize", "must be greater than 0")
 	}
 
-	// One value is 4 or 8 bytes, doubled when availability is interleaved.
+	// One value is 4 or 8 bytes, plus another one for the interleaved
+	// availability or status.
 	elemSize := uint64(4)
 	if flags&QueryResult64Bit != 0 {
 		elemSize = 8
 	}
-	if flags&QueryResultWithAvailability != 0 {
-		elemSize *= 2
-	}
+	elemSize *= queryValueCount(flags)
 	if stride == 0 {
 		stride = DeviceSize(elemSize)
 	}
 	// The spec only requires the last query's data to fit:
 	// dataSize >= (queryCount-1)*stride + <one query's data size>.
-	if uint64(queryCount-1)*uint64(stride)+elemSize > dataSize {
+	// Written as a division because the product can overflow.
+	if elemSize > dataSize || (queryCount > 1 && uint64(stride) > (dataSize-elemSize)/uint64(queryCount-1)) {
 		return nil, 0, NewValidationError("dataSize", "too small for the requested queries at this stride")
 	}
 
@@ -175,13 +184,9 @@ func getQueryPoolResultsTyped[T uint32 | uint64](device Device, queryPool QueryP
 		return nil, 0, err
 	}
 	elemSize := unsafe.Sizeof(T(0))
-	resultCount := queryCount
-	stride := C.VkDeviceSize(elemSize)
-	if flags&QueryResultWithAvailability != 0 {
-		resultCount = queryCount * 2
-		stride *= 2
-	}
-	results := make([]T, resultCount)
+	valueCount := queryValueCount(flags)
+	stride := C.VkDeviceSize(elemSize) * C.VkDeviceSize(valueCount)
+	results := make([]T, uint64(queryCount)*valueCount)
 	result := Result(C.vkGetQueryPoolResults(C.VkDevice(device), C.VkQueryPool(queryPool),
 		C.uint32_t(firstQuery), C.uint32_t(queryCount), C.size_t(uintptr(len(results))*elemSize),
 		unsafe.Pointer(&results[0]), stride, C.VkQueryResultFlags(flags)))

@@ -4,54 +4,76 @@ package vulkan
 #include <stdlib.h>
 #include <vulkan/vulkan.h>
 
-static PFN_vkCreateAccelerationStructureKHR pfn_vkCreateAccelerationStructureKHR = NULL;
-static PFN_vkDestroyAccelerationStructureKHR pfn_vkDestroyAccelerationStructureKHR = NULL;
-static PFN_vkCmdBuildAccelerationStructuresKHR pfn_vkCmdBuildAccelerationStructuresKHR = NULL;
-
-static void loadAccelerationStructureFunctions(VkDevice device) {
-    if (device == NULL) return;
-    if (pfn_vkCreateAccelerationStructureKHR == NULL) {
-        pfn_vkCreateAccelerationStructureKHR = (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(device, "vkCreateAccelerationStructureKHR");
-    }
-    if (pfn_vkDestroyAccelerationStructureKHR == NULL) {
-        pfn_vkDestroyAccelerationStructureKHR = (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(device, "vkDestroyAccelerationStructureKHR");
-    }
-    if (pfn_vkCmdBuildAccelerationStructuresKHR == NULL) {
-        pfn_vkCmdBuildAccelerationStructuresKHR = (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(device, "vkCmdBuildAccelerationStructuresKHR");
-    }
+static PFN_vkCreateAccelerationStructureKHR load_vkCreateAccelerationStructureKHR(VkDevice device) {
+    return (PFN_vkCreateAccelerationStructureKHR)vkGetDeviceProcAddr(device, "vkCreateAccelerationStructureKHR");
 }
 
-static VkResult call_vkCreateAccelerationStructureKHR(VkDevice device, const VkAccelerationStructureCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkAccelerationStructureKHR* pAccelerationStructure) {
-    if (pfn_vkCreateAccelerationStructureKHR != NULL) {
-        return pfn_vkCreateAccelerationStructureKHR(device, pCreateInfo, pAllocator, pAccelerationStructure);
-    }
-    return VK_ERROR_EXTENSION_NOT_PRESENT;
+static PFN_vkDestroyAccelerationStructureKHR load_vkDestroyAccelerationStructureKHR(VkDevice device) {
+    return (PFN_vkDestroyAccelerationStructureKHR)vkGetDeviceProcAddr(device, "vkDestroyAccelerationStructureKHR");
 }
 
-static void call_vkDestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR accelerationStructure, const VkAllocationCallbacks* pAllocator) {
-    if (pfn_vkDestroyAccelerationStructureKHR != NULL) {
-        pfn_vkDestroyAccelerationStructureKHR(device, accelerationStructure, pAllocator);
-    }
+static VkResult call_vkCreateAccelerationStructureKHR(PFN_vkCreateAccelerationStructureKHR pfn, VkDevice device, const VkAccelerationStructureCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkAccelerationStructureKHR* pAccelerationStructure) {
+    return pfn(device, pCreateInfo, pAllocator, pAccelerationStructure);
 }
 
-static void call_vkCmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t infoCount, const VkAccelerationStructureBuildGeometryInfoKHR* pInfos, const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
-    if (pfn_vkCmdBuildAccelerationStructuresKHR != NULL) {
-        pfn_vkCmdBuildAccelerationStructuresKHR(commandBuffer, infoCount, pInfos, ppBuildRangeInfos);
-    }
+static void call_vkDestroyAccelerationStructureKHR(PFN_vkDestroyAccelerationStructureKHR pfn, VkDevice device, VkAccelerationStructureKHR accelerationStructure, const VkAllocationCallbacks* pAllocator) {
+    pfn(device, accelerationStructure, pAllocator);
 }
 */
 import "C"
 
-import "unsafe"
+import (
+	"sync"
+	"unsafe"
+)
 
 // AccelerationStructureKHR represents the VkAccelerationStructureKHR handle.
 type AccelerationStructureKHR unsafe.Pointer
 
-// LoadAccelerationStructureFunctions loads the device-level acceleration structure functions.
+// accelerationStructureFunctions holds the device-level functions of one
+// device. Such pointers must not be used with any other device.
+type accelerationStructureFunctions struct {
+	create  C.PFN_vkCreateAccelerationStructureKHR
+	destroy C.PFN_vkDestroyAccelerationStructureKHR
+}
+
+var (
+	accelerationStructureFuncsMu    sync.Mutex
+	accelerationStructureFuncsByDev = make(map[Device]*accelerationStructureFunctions)
+)
+
+// LoadAccelerationStructureFunctions loads the device-level acceleration
+// structure functions. The functions that need them load them on first use, so
+// calling this is optional.
 func LoadAccelerationStructureFunctions(device Device) {
 	if device != nil {
-		C.loadAccelerationStructureFunctions(C.VkDevice(device))
+		accelerationStructureFunctionsForDevice(device)
 	}
+}
+
+// accelerationStructureFunctionsForDevice returns the functions of a device,
+// loading them on first use. Pointers are nil if the extension is not enabled.
+func accelerationStructureFunctionsForDevice(device Device) *accelerationStructureFunctions {
+	accelerationStructureFuncsMu.Lock()
+	defer accelerationStructureFuncsMu.Unlock()
+
+	if funcs := accelerationStructureFuncsByDev[device]; funcs != nil {
+		return funcs
+	}
+	funcs := &accelerationStructureFunctions{
+		create:  C.load_vkCreateAccelerationStructureKHR(C.VkDevice(device)),
+		destroy: C.load_vkDestroyAccelerationStructureKHR(C.VkDevice(device)),
+	}
+	accelerationStructureFuncsByDev[device] = funcs
+	return funcs
+}
+
+// unloadAccelerationStructureFunctions drops the functions of a destroyed
+// device.
+func unloadAccelerationStructureFunctions(device Device) {
+	accelerationStructureFuncsMu.Lock()
+	defer accelerationStructureFuncsMu.Unlock()
+	delete(accelerationStructureFuncsByDev, device)
 }
 
 // AccelerationStructureTypeKHR represents the type of acceleration structure.
@@ -81,7 +103,15 @@ func CreateAccelerationStructureKHR(device Device, createInfo *AccelerationStruc
 		return nil, NewValidationError("device", "cannot be nil")
 	}
 	if createInfo == nil {
-		return nil, &ValidationError{Field: "createInfo", Reason: "cannot be nil"}
+		return nil, NewValidationError("createInfo", "cannot be nil")
+	}
+	if createInfo.Buffer == nil {
+		return nil, NewValidationError("createInfo.Buffer", "cannot be nil")
+	}
+
+	funcs := accelerationStructureFunctionsForDevice(device)
+	if funcs.create == nil {
+		return nil, NewVulkanError(ErrorExtensionNotPresent, "CreateAccelerationStructureKHR", "vkCreateAccelerationStructureKHR not available (is VK_KHR_acceleration_structure enabled?)")
 	}
 
 	var cCreateInfo C.VkAccelerationStructureCreateInfoKHR
@@ -94,17 +124,19 @@ func CreateAccelerationStructureKHR(device Device, createInfo *AccelerationStruc
 
 	var cAccelerationStructure C.VkAccelerationStructureKHR
 
-	result := C.call_vkCreateAccelerationStructureKHR(
+	result := Result(C.call_vkCreateAccelerationStructureKHR(
+		funcs.create,
 		C.VkDevice(device),
 		&cCreateInfo,
 		nil,
 		&cAccelerationStructure,
-	)
+	))
 
-	if Result(result) != Success {
-		return nil, &VulkanError{Result: Result(result)}
+	if result != Success {
+		return nil, NewVulkanError(result, "CreateAccelerationStructureKHR", "failed to create acceleration structure")
 	}
 
+	trackResource("AccelerationStructure", unsafe.Pointer(cAccelerationStructure))
 	return AccelerationStructureKHR(cAccelerationStructure), nil
 }
 
@@ -113,7 +145,12 @@ func DestroyAccelerationStructureKHR(device Device, accelerationStructure Accele
 	if device == nil || accelerationStructure == nil {
 		return
 	}
-	C.call_vkDestroyAccelerationStructureKHR(C.VkDevice(device), C.VkAccelerationStructureKHR(accelerationStructure), nil)
+	funcs := accelerationStructureFunctionsForDevice(device)
+	if funcs.destroy == nil {
+		return
+	}
+	untrackResource("AccelerationStructure", unsafe.Pointer(accelerationStructure))
+	C.call_vkDestroyAccelerationStructureKHR(funcs.destroy, C.VkDevice(device), C.VkAccelerationStructureKHR(accelerationStructure), nil)
 }
 
 // CmdBuildAccelerationStructuresKHR builds acceleration structures (stubbed implementation).

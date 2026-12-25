@@ -86,8 +86,8 @@ static int loadVideoDeviceFunctions(VkDevice device) {
     pfn_vkCmdEncodeVideoKHR = (PFN_vkCmdEncodeVideoKHR)
         vkGetDeviceProcAddr(device, "vkCmdEncodeVideoKHR");
 
-    // Validate ALL loaded function pointers - returns false if any function failed to load.
-    // All functions are considered critical for proper video support.
+    // The base functions are mandatory. Decode and encode come from separate
+    // extensions, so a device may legitimately support only one of them.
     return pfn_vkCreateVideoSessionKHR != NULL &&
            pfn_vkDestroyVideoSessionKHR != NULL &&
            pfn_vkGetVideoSessionMemoryRequirementsKHR != NULL &&
@@ -97,8 +97,25 @@ static int loadVideoDeviceFunctions(VkDevice device) {
            pfn_vkCmdBeginVideoCodingKHR != NULL &&
            pfn_vkCmdEndVideoCodingKHR != NULL &&
            pfn_vkCmdControlVideoCodingKHR != NULL &&
-           pfn_vkCmdDecodeVideoKHR != NULL &&
-           pfn_vkCmdEncodeVideoKHR != NULL;
+           (pfn_vkCmdDecodeVideoKHR != NULL || pfn_vkCmdEncodeVideoKHR != NULL);
+}
+
+static void unloadVideoInstancePointers(void) {
+    pfn_vkGetPhysicalDeviceVideoCapabilitiesKHR = NULL;
+}
+
+static void unloadVideoDevicePointers(void) {
+    pfn_vkCreateVideoSessionKHR = NULL;
+    pfn_vkDestroyVideoSessionKHR = NULL;
+    pfn_vkGetVideoSessionMemoryRequirementsKHR = NULL;
+    pfn_vkBindVideoSessionMemoryKHR = NULL;
+    pfn_vkCreateVideoSessionParametersKHR = NULL;
+    pfn_vkDestroyVideoSessionParametersKHR = NULL;
+    pfn_vkCmdBeginVideoCodingKHR = NULL;
+    pfn_vkCmdEndVideoCodingKHR = NULL;
+    pfn_vkCmdControlVideoCodingKHR = NULL;
+    pfn_vkCmdDecodeVideoKHR = NULL;
+    pfn_vkCmdEncodeVideoKHR = NULL;
 }
 
 // Wrapper functions that use the dynamically loaded function pointers
@@ -234,14 +251,13 @@ import (
 	"unsafe"
 )
 
-// videoInstanceOnce and videoDeviceOnce ensure that video function pointers
-// are loaded exactly once, preventing data races if multiple goroutines
-// attempt to load them concurrently.
+// The video function pointers are process-wide C globals. The mutex guards
+// loading and unloading them; videoInstance and videoDevice name the handle
+// they were loaded from, or are nil when nothing is loaded.
 var (
-	videoInstanceOnce   sync.Once
-	videoInstanceLoaded bool
-	videoDeviceOnce     sync.Once
-	videoDeviceLoaded   bool
+	videoFuncsMu  sync.Mutex
+	videoInstance Instance
+	videoDevice   Device
 )
 
 // Video codec extension name constants
@@ -632,8 +648,8 @@ type VideoPictureResource struct {
 
 // VideoDecodeInfo contains parameters for video decode operations.
 //
-// LIMITATION: ReferenceSlots is not yet implemented and is currently
-// ignored by CmdDecodeVideo; supplying reference slots returns an error.
+// LIMITATION: ReferenceSlots is not yet implemented and is
+// rejected by CmdDecodeVideo; supplying reference slots returns an error.
 // See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
 type VideoDecodeInfo struct {
 	SrcBuffer          Buffer
@@ -649,8 +665,8 @@ type VideoDecodeInfo struct {
 
 // VideoEncodeInfo contains parameters for video encode operations.
 //
-// LIMITATION: ReferenceSlots is not yet implemented and is currently
-// ignored by CmdEncodeVideo; supplying reference slots returns an error.
+// LIMITATION: ReferenceSlots is not yet implemented and is
+// rejected by CmdEncodeVideo; supplying reference slots returns an error.
 // See https://github.com/darkace1998/Golang-Vulkan-api/issues/122.
 type VideoEncodeInfo struct {
 	SrcPictureResource VideoPictureResource
@@ -669,26 +685,49 @@ type VideoEncodeInfo struct {
 // This function MUST be called after creating a Vulkan instance and before using any video-related
 // functionality. If this function is not called, all video API calls will fail.
 //
-// This function is thread-safe. The underlying C function pointers are loaded exactly once;
-// subsequent calls return the cached result. Note that only one instance is supported at a time.
+// This function is thread-safe. Once loading has succeeded, subsequent calls return true without
+// loading again; a failed load is retried. Note that only one instance is supported at a time.
+// The functions are unloaded automatically when that instance is destroyed.
 // If you need to reload for a different instance, use ResetVideoInstanceFunctions first.
 //
 // Returns false if the video extension functions could not be loaded (e.g., if the Vulkan
 // implementation does not support the VK_KHR_video_queue extension).
 func LoadVideoInstanceFunctions(instance Instance) bool {
-	videoInstanceOnce.Do(func() {
-		videoInstanceLoaded = C.loadVideoInstanceFunctions(C.VkInstance(instance)) != 0
-	})
-	return videoInstanceLoaded
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if videoInstance != nil {
+		return true
+	}
+	if instance == nil {
+		return false
+	}
+	if C.loadVideoInstanceFunctions(C.VkInstance(instance)) == 0 {
+		C.unloadVideoInstancePointers()
+		return false
+	}
+	videoInstance = instance
+	return true
+}
+
+// unloadVideoInstanceFunctions drops the function pointers if they belong to
+// an instance that is being destroyed.
+func unloadVideoInstanceFunctions(instance Instance) {
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if instance != nil && videoInstance == instance {
+		C.unloadVideoInstancePointers()
+		videoInstance = nil
+	}
 }
 
 // ResetVideoInstanceFunctions resets the instance function loader so that
 // LoadVideoInstanceFunctions can be called again with a different instance.
-// This is NOT thread-safe and must not be called concurrently with
-// LoadVideoInstanceFunctions or any video API calls.
+// It must not be called concurrently with any video API calls.
 func ResetVideoInstanceFunctions() {
-	videoInstanceOnce = sync.Once{}
-	videoInstanceLoaded = false
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	C.unloadVideoInstancePointers()
+	videoInstance = nil
 }
 
 // LoadVideoDeviceFunctions loads video extension functions that require a Vulkan device.
@@ -696,25 +735,49 @@ func ResetVideoInstanceFunctions() {
 // This function MUST be called after creating a logical device and before using any video-related
 // functionality. If this function is not called, all video API calls will fail.
 //
-// This function is thread-safe. The underlying C function pointers are loaded exactly once;
-// subsequent calls return the cached result. Note that only one device is supported at a time.
+// This function is thread-safe. Once loading has succeeded, subsequent calls return true without
+// loading again; a failed load is retried. Note that only one device is supported at a time.
+// The functions are unloaded automatically when that device is destroyed.
 // If you need to reload for a different device, use ResetVideoDeviceFunctions first.
-// Returns false if any video extension function could not be loaded. This indicates the device
-// does not fully support the VK_KHR_video_queue extension.
+//
+// Returns false if the device was not created with VK_KHR_video_queue and at least one of
+// VK_KHR_video_decode_queue and VK_KHR_video_encode_queue.
 func LoadVideoDeviceFunctions(device Device) bool {
-	videoDeviceOnce.Do(func() {
-		videoDeviceLoaded = C.loadVideoDeviceFunctions(C.VkDevice(device)) != 0
-	})
-	return videoDeviceLoaded
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if videoDevice != nil {
+		return true
+	}
+	if device == nil {
+		return false
+	}
+	if C.loadVideoDeviceFunctions(C.VkDevice(device)) == 0 {
+		C.unloadVideoDevicePointers()
+		return false
+	}
+	videoDevice = device
+	return true
+}
+
+// unloadVideoSessionFunctions drops the function pointers if they belong to a
+// device that is being destroyed.
+func unloadVideoSessionFunctions(device Device) {
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	if device != nil && videoDevice == device {
+		C.unloadVideoDevicePointers()
+		videoDevice = nil
+	}
 }
 
 // ResetVideoDeviceFunctions resets the device function loader so that
 // LoadVideoDeviceFunctions can be called again with a different device.
-// This is NOT thread-safe and must not be called concurrently with
-// LoadVideoDeviceFunctions or any video API calls.
+// It must not be called concurrently with any video API calls.
 func ResetVideoDeviceFunctions() {
-	videoDeviceOnce = sync.Once{}
-	videoDeviceLoaded = false
+	videoFuncsMu.Lock()
+	defer videoFuncsMu.Unlock()
+	C.unloadVideoDevicePointers()
+	videoDevice = nil
 }
 
 // GetVideoCapabilities retrieves video codec capabilities for a physical device
@@ -953,6 +1016,7 @@ func CreateVideoSession(device Device, createInfo *VideoSessionCreateInfo) (Vide
 		return VideoSession(NullHandle), NewVulkanError(result, "CreateVideoSession", "failed to create video session")
 	}
 
+	trackResource("VideoSession", unsafe.Pointer(videoSession))
 	return VideoSession(videoSession), nil
 }
 
@@ -961,6 +1025,7 @@ func DestroyVideoSession(device Device, videoSession VideoSession) {
 	if device == nil || videoSession == VideoSession(NullHandle) {
 		return
 	}
+	untrackResource("VideoSession", unsafe.Pointer(videoSession))
 	C.call_vkDestroyVideoSessionKHR(C.VkDevice(device), C.VkVideoSessionKHR(videoSession), nil)
 }
 
@@ -1000,40 +1065,19 @@ func GetVideoSessionMemoryBindRequirements(device Device, videoSession VideoSess
 		return nil, NewValidationError("videoSession", "cannot be null")
 	}
 
-	var memReqCount C.uint32_t
-	result := Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
-		C.VkDevice(device),
-		C.VkVideoSessionKHR(videoSession),
-		&memReqCount,
-		nil,
-	))
-
-	if result != Success {
-		return nil, NewVulkanError(result, "GetVideoSessionMemoryRequirements", "failed to get memory requirements count")
+	cMemReqs, err := enumerateVk("GetVideoSessionMemoryRequirements", "memory requirements",
+		func(req *C.VkVideoSessionMemoryRequirementsKHR) {
+			req.sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR
+		},
+		func(count *C.uint32_t, items *C.VkVideoSessionMemoryRequirementsKHR) Result {
+			return Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
+				C.VkDevice(device), C.VkVideoSessionKHR(videoSession), count, items))
+		})
+	if err != nil {
+		return nil, err
 	}
 
-	if memReqCount == 0 {
-		return []VideoSessionMemoryRequirements{}, nil
-	}
-
-	cMemReqs := make([]C.VkVideoSessionMemoryRequirementsKHR, memReqCount)
-	for i := range cMemReqs {
-		cMemReqs[i].sType = C.VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR
-		cMemReqs[i].pNext = nil
-	}
-
-	result = Result(C.call_vkGetVideoSessionMemoryRequirementsKHR(
-		C.VkDevice(device),
-		C.VkVideoSessionKHR(videoSession),
-		&memReqCount,
-		&cMemReqs[0],
-	))
-
-	if result != Success {
-		return nil, NewVulkanError(result, "GetVideoSessionMemoryRequirements", "failed to get memory requirements")
-	}
-
-	memReqs := make([]VideoSessionMemoryRequirements, memReqCount)
+	memReqs := make([]VideoSessionMemoryRequirements, len(cMemReqs))
 	for i := range memReqs {
 		memReqs[i] = VideoSessionMemoryRequirements{
 			MemoryBindIndex: uint32(cMemReqs[i].memoryBindIndex),
@@ -1158,6 +1202,7 @@ func CreateVideoSessionParameters(device Device, createInfo *VideoSessionParamet
 		return VideoSessionParameters(NullHandle), NewVulkanError(result, "CreateVideoSessionParameters", "failed to create video session parameters")
 	}
 
+	trackResource("VideoSessionParameters", unsafe.Pointer(videoSessionParams))
 	return VideoSessionParameters(videoSessionParams), nil
 }
 
@@ -1166,6 +1211,7 @@ func DestroyVideoSessionParameters(device Device, videoSessionParameters VideoSe
 	if device == nil || videoSessionParameters == VideoSessionParameters(NullHandle) {
 		return
 	}
+	untrackResource("VideoSessionParameters", unsafe.Pointer(videoSessionParameters))
 	C.call_vkDestroyVideoSessionParametersKHR(C.VkDevice(device), C.VkVideoSessionParametersKHR(videoSessionParameters), nil)
 }
 
@@ -1209,7 +1255,6 @@ type VideoBeginCodingInfo struct {
 	VideoSessionParameters VideoSessionParameters
 }
 
-// CmdEndVideoCoding executes the operation
 // CmdEndVideoCoding ends video coding operations in a command buffer.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 func CmdEndVideoCoding(commandBuffer CommandBuffer) error {
@@ -1228,7 +1273,6 @@ func CmdEndVideoCoding(commandBuffer CommandBuffer) error {
 	return nil
 }
 
-// CmdControlVideoCoding executes the operation
 // CmdControlVideoCoding controls video coding operations.
 // Returns an error if LoadVideoDeviceFunctions was not called or video extensions are not supported.
 func CmdControlVideoCoding(commandBuffer CommandBuffer, controlInfo *VideoCodingControlInfo) error {

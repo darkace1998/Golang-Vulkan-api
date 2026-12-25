@@ -25,10 +25,10 @@ func (e *VulkanError) Unwrap() error {
 	return e.Result
 }
 
-// IsVulkanError checks if an error is a VulkanError
+// IsVulkanError checks if an error is, or wraps, a VulkanError
 func IsVulkanError(err error) bool {
-	_, ok := err.(*VulkanError)
-	return ok
+	var vErr *VulkanError
+	return errors.As(err, &vErr)
 }
 
 // NewVulkanError creates a new VulkanError
@@ -43,22 +43,19 @@ func NewVulkanError(result Result, operation string, details string) *VulkanErro
 // IsErrorDeviceLost checks if an error indicates that the Vulkan device has been lost
 // (VK_ERROR_DEVICE_LOST). It correctly unwraps nested errors.
 func IsErrorDeviceLost(err error) bool {
-	var vErr *VulkanError
-	return errors.As(err, &vErr) && vErr.Result == ErrorDeviceLost
+	return errors.Is(err, ErrorDeviceLost)
 }
 
 // IsErrorSurfaceLost checks if an error indicates that the Vulkan surface has been lost
 // (VK_ERROR_SURFACE_LOST_KHR). It correctly unwraps nested errors.
 func IsErrorSurfaceLost(err error) bool {
-	var vErr *VulkanError
-	return errors.As(err, &vErr) && vErr.Result == ErrorSurfaceLostKHR
+	return errors.Is(err, ErrorSurfaceLostKHR)
 }
 
 // IsErrorOutOfDate checks if an error indicates that the Vulkan swapchain is out of date
 // (VK_ERROR_OUT_OF_DATE_KHR). It correctly unwraps nested errors.
 func IsErrorOutOfDate(err error) bool {
-	var vErr *VulkanError
-	return errors.As(err, &vErr) && vErr.Result == ErrorOutOfDateKHR
+	return errors.Is(err, ErrorOutOfDateKHR)
 }
 
 // ValidationError represents input validation errors

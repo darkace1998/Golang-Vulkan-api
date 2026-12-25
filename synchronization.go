@@ -223,8 +223,8 @@ func DestroyEvent(device Device, event Event) {
 	if device == nil || event == nil {
 		return
 	}
-	C.vkDestroyEvent(C.VkDevice(device), C.VkEvent(event), nil)
 	untrackResource("Event", unsafe.Pointer(event))
+	C.vkDestroyEvent(C.VkDevice(device), C.VkEvent(event), nil)
 }
 
 // SetEvent sets an event to signaled state from the host

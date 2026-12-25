@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,100 @@ func BenchmarkCalculateStabilityScore(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		app.calculateStabilityScore()
+	}
+}
+
+func TestFrameStatistics(t *testing.T) {
+	start := time.Now()
+	app := &BenchmarkApp{startTime: start, lastFrameTime: start, minFPS: math.Inf(1)}
+
+	// 100 frames of 10ms followed by one of 50ms
+	now := start
+	for i := 0; i < 100; i++ {
+		now = now.Add(10 * time.Millisecond)
+		app.recordFrame(now)
+	}
+	app.recordFrame(now.Add(50 * time.Millisecond))
+
+	near := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > want*0.001 {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+	if app.frameCount != 101 {
+		t.Errorf("frameCount = %d, want 101", app.frameCount)
+	}
+	near("average FPS", app.avgFPS, 101/1.05)
+	near("minimum FPS", app.minFPS, 20)
+	near("maximum FPS", app.maxFPS, 100)
+	percentiles := app.calculateFrameTimePercentiles()
+	near("median frame time", percentiles[50], 10)
+	near("99th percentile frame time", percentiles[99], 10)
+}
+
+func TestParseConfiguration(t *testing.T) {
+	config, err := parseConfiguration("benchmark", "ultra", "2560x1440", 0, 60)
+	if err != nil {
+		t.Fatalf("parseConfiguration failed: %v", err)
+	}
+	if config.Duration != defaultBenchmarkDuration || config.Resolution.Width != 2560 || config.Quality != QualityUltra {
+		t.Errorf("unexpected configuration: %+v", config)
+	}
+	if config, err := parseConfiguration("stress", "low", "4k", 0, 60); err != nil || config.Duration != 0 {
+		t.Errorf("a stress test without a duration must be infinite: %+v, %v", config, err)
+	}
+
+	for name, args := range map[string]struct {
+		resolution string
+		duration   time.Duration
+		fps        int
+	}{
+		"resolution":   {"huge", 0, 60},
+		"zero width":   {"0x100", 0, 60},
+		"zero FPS":     {"1080p", 0, 0},
+		"negative FPS": {"1080p", 0, -1},
+		"duration":     {"1080p", -time.Second, 60},
+	} {
+		if _, err := parseConfiguration("stress", "low", args.resolution, args.duration, args.fps); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// TestRunTest runs the whole loop including the monitoring goroutine; with
+// -race it verifies the locking between the two.
+func TestRunTest(t *testing.T) {
+	for _, quality := range []GraphicsQuality{QualityLow, QualityUltra} {
+		app := &BenchmarkApp{
+			quality: quality, resolution: Resolution{64, 64, "64x64"}, targetFPS: 100,
+			maxDuration: 1200 * time.Millisecond, monitoringEnabled: true, artifactDetection: true,
+		}
+		app.runTest()
+		results := app.generateResults()
+		if results.TotalFrames == 0 || results.AverageFPS > 110 {
+			t.Errorf("quality %d: %d frames at %.1f FPS, want at most 100 FPS", quality, results.TotalFrames, results.AverageFPS)
+		}
+		if len(app.performanceLog) == 0 {
+			t.Errorf("quality %d: no performance data was logged", quality)
+		}
+	}
+}
+
+func TestGPUWorkload(t *testing.T) {
+	app := &BenchmarkApp{resolution: Resolution{100, 30, "100x30"}}
+	if err := app.initVulkan(); err != nil {
+		app.cleanup()
+		t.Skipf("Vulkan is not available: %v", err)
+	}
+	defer app.cleanup()
+	if err := app.initWorkload(); err != nil {
+		t.Fatalf("initWorkload failed: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		app.renderFrame()
+	}
+	if app.renderErr != nil || app.frameCount != 3 {
+		t.Errorf("rendered %d frames, error %v; want 3 frames", app.frameCount, app.renderErr)
 	}
 }

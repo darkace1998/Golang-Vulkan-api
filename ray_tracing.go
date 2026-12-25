@@ -25,6 +25,7 @@ static void call_vkCmdTraceRaysKHR(PFN_vkCmdTraceRaysKHR pfn, VkCommandBuffer co
 */
 import "C"
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -192,6 +193,15 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 		return nil, &ValidationError{Field: "createInfos", Reason: "cannot be empty"}
 	}
 
+	for i := range createInfos {
+		if createInfos[i].LibraryInfo != nil {
+			return nil, NewValidationError(fmt.Sprintf("createInfos[%d].LibraryInfo", i), "pipeline libraries are not implemented")
+		}
+		if createInfos[i].LibraryInterface != nil {
+			return nil, NewValidationError(fmt.Sprintf("createInfos[%d].LibraryInterface", i), "pipeline libraries are not implemented")
+		}
+	}
+
 	funcs, err := rayTracingFunctionsForDevice(device)
 	if err != nil {
 		return nil, err
@@ -244,6 +254,21 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 			pinner.Pin(&cGroups[0])
 			cCreateInfos[i].pGroups = &cGroups[0]
 		}
+
+		// Dynamic state
+		if ci.DynamicState != nil && len(ci.DynamicState.DynamicStates) > 0 {
+			cStates := make([]C.VkDynamicState, len(ci.DynamicState.DynamicStates))
+			for j, state := range ci.DynamicState.DynamicStates {
+				cStates[j] = C.VkDynamicState(state)
+			}
+			pinner.Pin(&cStates[0])
+			cDynamicState := new(C.VkPipelineDynamicStateCreateInfo)
+			cDynamicState.sType = C.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO
+			cDynamicState.dynamicStateCount = C.uint32_t(len(cStates))
+			cDynamicState.pDynamicStates = &cStates[0]
+			pinner.Pin(cDynamicState)
+			cCreateInfos[i].pDynamicState = cDynamicState
+		}
 	}
 
 	cPipelines := make([]C.VkPipeline, len(createInfos))
@@ -267,7 +292,7 @@ func CreateRayTracingPipelinesKHR(device Device, pipelineCache PipelineCache, cr
 				C.vkDestroyPipeline(C.VkDevice(device), p, nil)
 			}
 		}
-		return nil, &VulkanError{Result: Result(result)}
+		return nil, NewVulkanError(Result(result), "vkCreateRayTracingPipelinesKHR", "")
 	}
 
 	pipelines := make([]Pipeline, len(createInfos))

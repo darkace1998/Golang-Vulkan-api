@@ -6,7 +6,8 @@ GPU stress testing and benchmarking example for the Golang Vulkan API.
 
 - Entry point: `graphics_benchmark.go`
 - Supports `stress` and `benchmark` modes
-- Supports `-sim` for non-Vulkan environments
+- Runs a compute shader over a frame-sized buffer every frame; quality sets its cost
+- Supports `-sim` for non-Vulkan environments, where the workload is simulated on the CPU
 - Uses best-effort GPU sensor data when available
 
 ## Quick Start
@@ -52,9 +53,9 @@ go build -o gpu_stress_test ./examples/benchmark
 | `-mode` | `stress` or `benchmark` | `stress` |
 | `-quality` | `low`, `medium`, `high`, `ultra` | `high` |
 | `-resolution` | `720p`, `1080p`, `1440p`, `4K`, or `WIDTHxHEIGHT` | `1080p` |
-| `-duration` | Test duration (`0` for infinite stress test) | `0` |
+| `-duration` | Test duration (`0` for an infinite stress test or a 1 minute benchmark) | `0` |
 | `-fps` | Target FPS for the test | `60` |
-| `-output` | Output directory for logs, reports, and CSV exports | empty |
+| `-output` | Output directory for the CSV export | current directory |
 | `-csv` | Export performance data to CSV | `false` |
 | `-artifacts` | Enable artifact detection mode | `false` |
 | `-sim` | Force simulation mode (no Vulkan) | `false` |

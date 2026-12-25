@@ -184,8 +184,8 @@ func CreatePipelineCache(device Device, createInfo *PipelineCacheCreateInfo) (Pi
 // DestroyPipelineCache destroys a pipeline cache
 func DestroyPipelineCache(device Device, pipelineCache PipelineCache) {
 	if device != nil && pipelineCache != nil {
-		C.vkDestroyPipelineCache(C.VkDevice(device), C.VkPipelineCache(pipelineCache), nil)
 		untrackResource("PipelineCache", unsafe.Pointer(pipelineCache))
+		C.vkDestroyPipelineCache(C.VkDevice(device), C.VkPipelineCache(pipelineCache), nil)
 	}
 }
 
@@ -198,25 +198,17 @@ func GetPipelineCacheData(device Device, pipelineCache PipelineCache) ([]byte, e
 		return nil, NewValidationError("pipelineCache", "cannot be nil")
 	}
 
-	// First, get the size of the cache data
-	var dataSize C.size_t
-	result := Result(C.vkGetPipelineCacheData(C.VkDevice(device), C.VkPipelineCache(pipelineCache), &dataSize, nil))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetPipelineCacheData", "failed to get pipeline cache data size")
+	data, err := enumerateVk("GetPipelineCacheData", "pipeline cache data", nil,
+		func(size *C.size_t, data *byte) Result {
+			return Result(C.vkGetPipelineCacheData(C.VkDevice(device), C.VkPipelineCache(pipelineCache), size, unsafe.Pointer(data)))
+		})
+	if err != nil {
+		return nil, err
 	}
-
-	if dataSize == 0 {
-		return []byte{}, nil
+	if data == nil {
+		data = []byte{}
 	}
-
-	// Allocate buffer and retrieve data
-	data := make([]byte, dataSize)
-	result = Result(C.vkGetPipelineCacheData(C.VkDevice(device), C.VkPipelineCache(pipelineCache), &dataSize, unsafe.Pointer(&data[0])))
-	if result != Success {
-		return nil, NewVulkanError(result, "GetPipelineCacheData", "failed to get pipeline cache data")
-	}
-
-	return data[:dataSize], nil
+	return data, nil
 }
 
 // MergePipelineCaches merges multiple pipeline caches into a destination cache
@@ -298,8 +290,8 @@ func CreateBufferView(device Device, createInfo *BufferViewCreateInfo) (BufferVi
 // DestroyBufferView destroys a buffer view
 func DestroyBufferView(device Device, bufferView BufferView) {
 	if device != nil && bufferView != nil {
-		C.vkDestroyBufferView(C.VkDevice(device), C.VkBufferView(bufferView), nil)
 		untrackResource("BufferView", unsafe.Pointer(bufferView))
+		C.vkDestroyBufferView(C.VkDevice(device), C.VkBufferView(bufferView), nil)
 	}
 }
 

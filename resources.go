@@ -52,30 +52,38 @@ func getLayoutTransitionAccessAndStages(oldLayout, newLayout ImageLayout) (Acces
 	var srcStage PipelineStageFlags
 	var dstStage PipelineStageFlags
 
-	// Determine access masks and pipeline stages based on the transition
+	// Determine access masks and pipeline stages based on the transition.
+	//
+	// Transitions from UNDEFINED name the stage that uses the new layout as
+	// their source as well. This orders them after earlier uses of the image
+	// (it may be reused every frame) and after a swapchain acquire semaphore
+	// that is waited on in that stage, which TOP_OF_PIPE would not do.
+	//
+	// Shader reads use ALL_COMMANDS: the reading shader stage is not known
+	// here, and naming one would be invalid on queues that do not support it.
 	switch {
 	case oldLayout == ImageLayoutUndefined && newLayout == ImageLayoutTransferDstOptimal:
-		srcAccessMask = 0
+		srcAccessMask = AccessTransferWriteBit
 		dstAccessMask = AccessTransferWriteBit
-		srcStage = PipelineStageTopOfPipeBit
+		srcStage = PipelineStageTransferBit
 		dstStage = PipelineStageTransferBit
 
 	case oldLayout == ImageLayoutTransferDstOptimal && newLayout == ImageLayoutShaderReadOnlyOptimal:
 		srcAccessMask = AccessTransferWriteBit
 		dstAccessMask = AccessShaderReadBit
 		srcStage = PipelineStageTransferBit
-		dstStage = PipelineStageFragmentShaderBit
+		dstStage = PipelineStageAllCommandsBit
 
 	case oldLayout == ImageLayoutUndefined && newLayout == ImageLayoutDepthStencilAttachmentOptimal:
-		srcAccessMask = 0
+		srcAccessMask = AccessDepthStencilAttachmentWriteBit
 		dstAccessMask = AccessDepthStencilAttachmentReadBit | AccessDepthStencilAttachmentWriteBit
-		srcStage = PipelineStageTopOfPipeBit
-		dstStage = PipelineStageEarlyFragmentTestsBit
+		srcStage = PipelineStageEarlyFragmentTestsBit | PipelineStageLateFragmentTestsBit
+		dstStage = PipelineStageEarlyFragmentTestsBit | PipelineStageLateFragmentTestsBit
 
 	case oldLayout == ImageLayoutUndefined && newLayout == ImageLayoutColorAttachmentOptimal:
-		srcAccessMask = 0
+		srcAccessMask = AccessColorAttachmentWriteBit
 		dstAccessMask = AccessColorAttachmentReadBit | AccessColorAttachmentWriteBit
-		srcStage = PipelineStageTopOfPipeBit
+		srcStage = PipelineStageColorAttachmentOutputBit
 		dstStage = PipelineStageColorAttachmentOutputBit
 
 	case oldLayout == ImageLayoutColorAttachmentOptimal && newLayout == ImageLayoutPresentSrcKHR:
@@ -88,18 +96,18 @@ func getLayoutTransitionAccessAndStages(oldLayout, newLayout ImageLayout) (Acces
 		srcAccessMask = AccessTransferReadBit
 		dstAccessMask = AccessShaderReadBit
 		srcStage = PipelineStageTransferBit
-		dstStage = PipelineStageFragmentShaderBit
+		dstStage = PipelineStageAllCommandsBit
 
 	case oldLayout == ImageLayoutShaderReadOnlyOptimal && newLayout == ImageLayoutTransferSrcOptimal:
 		srcAccessMask = AccessShaderReadBit
 		dstAccessMask = AccessTransferReadBit
-		srcStage = PipelineStageFragmentShaderBit
+		srcStage = PipelineStageAllCommandsBit
 		dstStage = PipelineStageTransferBit
 
 	case oldLayout == ImageLayoutShaderReadOnlyOptimal && newLayout == ImageLayoutTransferDstOptimal:
 		srcAccessMask = AccessShaderReadBit
 		dstAccessMask = AccessTransferWriteBit
-		srcStage = PipelineStageFragmentShaderBit
+		srcStage = PipelineStageAllCommandsBit
 		dstStage = PipelineStageTransferBit
 
 	case oldLayout == ImageLayoutGeneral && newLayout == ImageLayoutTransferSrcOptimal:
@@ -394,9 +402,9 @@ func CmdFillBuffer(
 	)
 }
 
-// CmdUpdateBuffer executes the operation
-// CmdUpdateBuffer updates buffer contents inline from host memory
-// The data size must be less than or equal to 65536 bytes and a multiple of 4
+// CmdUpdateBuffer updates buffer contents inline from host memory.
+// The data size must be less than or equal to 65536 bytes, and both the data
+// size and dstOffset must be multiples of 4; other calls are ignored.
 func CmdUpdateBuffer(
 	commandBuffer CommandBuffer,
 	dstBuffer Buffer,
@@ -404,6 +412,11 @@ func CmdUpdateBuffer(
 	data []byte,
 ) {
 	if commandBuffer == nil || dstBuffer == nil || len(data) == 0 {
+		return
+	}
+
+	// Vulkan requires the offset and size to be multiples of 4
+	if dstOffset%4 != 0 || len(data)%4 != 0 {
 		return
 	}
 

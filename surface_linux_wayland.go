@@ -44,5 +44,6 @@ func CreateWaylandSurfaceKHR(instance Instance, createInfo *WaylandSurfaceCreate
 	if result != Success {
 		return nil, NewVulkanError(result, "CreateWaylandSurfaceKHR", "failed to create Wayland surface")
 	}
+	trackResource("Surface", unsafe.Pointer(surface))
 	return Surface(surface), nil
 }

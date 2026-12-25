@@ -68,6 +68,27 @@ func main() {
 	fmt.Printf("   ✓ Geometry Shader: %t\n", features.GeometryShader)
 	fmt.Printf("   ✓ Multi Draw Indirect: %t\n", features.MultiDrawIndirect)
 
+	// The core 1.3 functions used below may only be called on a device that was
+	// created with the corresponding features enabled.
+	supported, err := vulkan.GetPhysicalDeviceVulkanFeatures(physicalDevice)
+	if err != nil {
+		log.Fatalf("Failed to query Vulkan 1.3 features: %v", err)
+	}
+	features13 := vulkan.PhysicalDeviceVulkan13Features{
+		DynamicRendering: true,
+		Synchronization2: true,
+		PrivateData:      true,
+		Maintenance4:     true,
+	}
+	fmt.Printf("   ✓ Dynamic Rendering: %t\n", supported.Vulkan13.DynamicRendering)
+	fmt.Printf("   ✓ Synchronization2: %t\n", supported.Vulkan13.Synchronization2)
+	fmt.Printf("   ✓ Private Data: %t\n", supported.Vulkan13.PrivateData)
+	fmt.Printf("   ✓ Maintenance4: %t\n", supported.Vulkan13.Maintenance4)
+	if !supported.Vulkan13.DynamicRendering || !supported.Vulkan13.Synchronization2 ||
+		!supported.Vulkan13.PrivateData || !supported.Vulkan13.Maintenance4 {
+		log.Fatal("The device does not support the Vulkan 1.3 features used by this example")
+	}
+
 	// Test 5: Create logical device
 	fmt.Println("\n5. Creating logical device...")
 	queueFamilies := vulkan.GetPhysicalDeviceQueueFamilyProperties(physicalDevice)
@@ -107,9 +128,10 @@ func main() {
 	}
 
 	deviceCreateInfo := &vulkan.DeviceCreateInfo{
-		QueueCreateInfos:      queueCreateInfos,
-		EnabledFeatures:       &features,  // Enable all available features
-		EnabledExtensionNames: []string{}, // Add device extensions as needed
+		QueueCreateInfos:        queueCreateInfos,
+		EnabledFeatures:         &features, // Enable all available core 1.0 features
+		EnabledVulkan13Features: &features13,
+		EnabledExtensionNames:   []string{}, // Add device extensions as needed
 	}
 
 	device, err := vulkan.CreateDevice(physicalDevice, deviceCreateInfo)
